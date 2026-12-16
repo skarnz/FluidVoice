@@ -2300,6 +2300,10 @@ private extension SettingsView {
         FluidSettingsGroup(title: "Dictionary") {
             DictionarySuggestionsSettingsRow()
         }
+
+        FluidSettingsGroup(title: "Pipelines") {
+            DictationPipelinesSettingsSection()
+        }
     }
 
     // MARK: - General page
