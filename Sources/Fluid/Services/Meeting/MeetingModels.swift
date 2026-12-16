@@ -922,6 +922,33 @@ nonisolated struct MeetingChapter: Codable, Identifiable, Equatable, Sendable {
     var endSeconds: TimeInterval
 }
 
+/// Cloud-sync and local-cache eviction metadata for shared Google Drive interop (FluidVoice ↔ Hex).
+nonisolated struct MeetingCloudSyncState: Codable, Equatable, Sendable {
+    /// Origin app (`"fluidvoice"`, `"granola"`, or `"hex"`).
+    var source: String = "fluidvoice"
+    /// Stable cross-app meeting identifier (FluidVoice UUID string, Granola `not_...`, or Hex ID).
+    var sourceId: String
+    /// Last time this exact content hash was verified present in Google Drive.
+    var cloudSyncedAt: Date? = nil
+    /// SHA-256 hex digest of the canonical `meeting.json` bytes last synced to Drive.
+    var contentSha256: String? = nil
+    /// Relative folder path inside the Drive sync root, e.g. `FreeAxez/2026-12-16 - Sync__abcd1234`.
+    var driveRelativePath: String? = nil
+    /// Google Drive folder ID for this meeting's canonical directory.
+    var driveFolderID: String? = nil
+    /// Google Drive file IDs keyed by filename (`meeting.json`, `notes.md`, `transcript.md`).
+    var driveFileIDs: [String: String]? = nil
+    /// True when local verbatim transcript segments were evicted after verified cloud sync (>60 days).
+    var isLocallyEvicted: Bool? = nil
+    /// Timestamp when local transcript segments were evicted into a ~1 KB metadata stub.
+    var evictedAt: Date? = nil
+    /// Cached counts preserved on evicted stubs for instant listing & search without network calls.
+    var cachedSegmentCount: Int? = nil
+    var cachedHasSummary: Bool? = nil
+    var cachedHasPrivateNotes: Bool? = nil
+    var cachedSummaryPreview: String? = nil
+}
+
 nonisolated struct MeetingSession: Codable, Identifiable, Equatable {
     static let currentSchemaVersion = 1
 
@@ -981,9 +1008,60 @@ nonisolated struct MeetingSession: Codable, Identifiable, Equatable {
     /// Set when the transcript named a meeting that still had its automatic name.
     /// Optional so sessions saved before generated titles still decode.
     var generatedTitle: MeetingGeneratedTitle? = nil
+    /// Original calendar invite title, preserved separately if the meeting is later renamed.
+    /// Optional so earlier manifests decode cleanly.
+    var calendarTitle: String? = nil
     /// Topic chapters generated live during the meeting and refined post-meeting.
     /// Optional so earlier manifests decode cleanly.
     var chapters: [MeetingChapter]? = nil
+    /// Assigned client/project folder IDs matching `folders.json` (and Granola folder IDs).
+    /// Optional so earlier manifests decode cleanly.
+    // swiftlint:disable:next discouraged_optional_collection
+    var folderIDs: [String]? = nil
+    /// Display names corresponding to `folderIDs` for fast rendering and offline/CLI reads.
+    /// Optional so earlier manifests decode cleanly.
+    // swiftlint:disable:next discouraged_optional_collection
+    var folderNames: [String]? = nil
+    /// Selected Granola-compatible summary template ID for this meeting (nil = Default / Auto).
+    var summaryTemplateID: String? = nil
+    /// Shared Google Drive sync state & local-eviction metadata (FluidVoice ↔ Hex interop).
+    var cloudSync: MeetingCloudSyncState? = nil
+
+    /// True when this session has been archived to a lightweight local stub after verified cloud sync.
+    var isLocallyEvicted: Bool {
+        self.cloudSync?.isLocallyEvicted == true
+    }
+
+    /// Assigns explicit folders to this session, normalizing empty lists to nil.
+    mutating func assignFolders(_ folders: [MeetingFolder]) {
+        var seen = Set<String>()
+        let unique = folders.filter { seen.insert($0.id).inserted }
+        if unique.isEmpty {
+            self.folderIDs = nil
+            self.folderNames = nil
+        } else {
+            self.folderIDs = unique.map(\.id)
+            self.folderNames = unique.map(\.name)
+        }
+        self.updatedAt = Date()
+    }
+
+    /// Auto-assigns matching client folders from calendar attendee domains and titles if the user
+    /// has not already assigned folders to this session. Returns true if folders changed.
+    @discardableResult
+    mutating func autoAssignFoldersIfEmpty(from folders: [MeetingFolder]) -> Bool {
+        guard (self.folderIDs ?? []).isEmpty else { return false }
+        let attendeeDomains = self.calendarLink?.event.attendees.compactMap(\.emailDomain) ?? []
+        let matches = MeetingFolderMatcher.matchFolders(
+            title: self.displayTitle,
+            calendarTitle: self.calendarTitle ?? self.calendarLink?.event.title,
+            attendeeDomains: attendeeDomains,
+            in: folders
+        )
+        guard !matches.isEmpty else { return false }
+        self.assignFolders(matches)
+        return true
+    }
 
     /// What a default title adds after its base: the start date and time.
     static func defaultTitleStamp(_ startedAt: Date) -> String {

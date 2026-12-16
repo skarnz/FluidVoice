@@ -12,6 +12,9 @@ struct MeetingRecordingSettings: View {
     @Binding var retentionPolicy: MeetingAudioRetentionPolicy
     @ObservedObject private var dismissalAdvisor = MeetingAutoDetectDismissalAdvisor.shared
     @ObservedObject private var appServices = AppServices.shared
+    @ObservedObject private var settings = SettingsStore.shared
+    @State private var isSyncingDrive = false
+    @State private var driveSyncStatusMessage: String?
 
     let applications: [MeetingApplicationOption]
     let microphones: [MeetingMicrophoneOption]
@@ -380,6 +383,123 @@ struct MeetingRecordingSettings: View {
             Text("Expired audio is removed while FluidVoice is running.")
                 .fluidText(.label)
                 .foregroundStyle(self.theme.look.secondaryText)
+
+            MeetingSettingsGroup(title: "Shared Google Drive Sync & Local Cache") {
+                VStack(spacing: 0) {
+                    MeetingAdaptiveSetupRow(
+                        title: "Sync meetings to Google Drive",
+                        detail: "Shares canonical meeting.json, notes.md, and transcript.md with Hex via Executor or local mirror.",
+                        trailingSwitch: true
+                    ) {
+                        Toggle(
+                            "Sync meetings to Google Drive",
+                            isOn: Binding(
+                                get: { self.settings.meetingDriveSyncEnabled },
+                                set: { self.settings.meetingDriveSyncEnabled = $0 }
+                            )
+                        )
+                        .fluidSettingsSwitch()
+                        .accessibilityLabel("Sync meetings to Google Drive")
+                    }
+
+                    FluidHairline()
+                    MeetingAdaptiveSetupRow(
+                        title: "Local transcript cache",
+                        detail: "Older verified cloud-synced meetings collapse to ~1 KB stubs and hydrate on demand."
+                    ) {
+                        Menu {
+                            Picker(
+                                "Local cache",
+                                selection: Binding(
+                                    get: { self.settings.meetingLocalCacheDays },
+                                    set: { self.settings.meetingLocalCacheDays = $0 }
+                                )
+                            ) {
+                                Text("30 days").tag(30)
+                                Text("60 days (2 months)").tag(60)
+                                Text("90 days").tag(90)
+                                Text("Forever (keep all locally)").tag(0)
+                            }
+                            .pickerStyle(.inline)
+                        } label: {
+                            Text(Self.cacheDaysLabel(self.settings.meetingLocalCacheDays))
+                        }
+                        .fluidDropdownStyle(fillsWidth: true)
+                        .accessibilityLabel("Local transcript cache window")
+                    }
+
+                    FluidHairline()
+                    MeetingAdaptiveSetupRow(
+                        title: "Drive parent folder ID",
+                        detail: "Default Aiscend folder; syncs into its \"\(self.settings.meetingDriveSubfolderName)\" subfolder."
+                    ) {
+                        TextField(
+                            "Folder ID",
+                            text: Binding(
+                                get: { self.settings.meetingDriveParentFolderID },
+                                set: { self.settings.meetingDriveParentFolderID = $0 }
+                            )
+                        )
+                        .textFieldStyle(.roundedBorder)
+                    }
+
+                    FluidHairline()
+                    HStack(spacing: self.theme.metrics.spacing.md) {
+                        Button(self.isSyncingDrive ? "Syncing…" : "Sync now", systemImage: "arrow.triangle.2.circlepath") {
+                            self.runManualDriveSync()
+                        }
+                        .meetingGlassAction()
+                        .disabled(self.isSyncingDrive)
+                        if let status = self.driveSyncStatusMessage {
+                            Text(status)
+                                .fluidText(.label)
+                                .foregroundStyle(self.theme.look.secondaryText)
+                                .lineLimit(2)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.top, self.theme.metrics.spacing.sm)
+                }
+            }
+        }
+    }
+
+    private static func cacheDaysLabel(_ days: Int) -> String {
+        switch days {
+        case 0: return "Forever"
+        case 30: return "30 days"
+        case 60: return "60 days (2 months)"
+        case 90: return "90 days"
+        default: return "\(days) days"
+        }
+    }
+
+    private func runManualDriveSync() {
+        guard !self.isSyncingDrive else { return }
+        self.isSyncingDrive = true
+        self.driveSyncStatusMessage = "Syncing with Google Drive…"
+        let config = self.settings.meetingDriveSyncConfiguration
+        Task {
+            let root = await MeetingSessionStore.shared.storageRootDirectory() ?? FluidServeMeetings.defaultRoot()
+            do {
+                let report = try await MeetingDriveSyncEngine.sync(
+                    meetingsRoot: root,
+                    configuration: config
+                )
+                await MainActor.run {
+                    self.isSyncingDrive = false
+                    if report.status == "queued_offline" {
+                        self.driveSyncStatusMessage = "Offline — queued \(report.queuedOfflineCount) meeting(s)."
+                    } else {
+                        self.driveSyncStatusMessage = "Synced (\(report.transportName)): \(report.pushedCount) pushed, \(report.pulledCount + report.pulledAsStubCount) pulled, \(report.evictedCount) archived."
+                    }
+                }
+            } catch {
+                await MainActor.run {
+                    self.isSyncingDrive = false
+                    self.driveSyncStatusMessage = "Sync failed: \(error.localizedDescription)"
+                }
+            }
         }
     }
 

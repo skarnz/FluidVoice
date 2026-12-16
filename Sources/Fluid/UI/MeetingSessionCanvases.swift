@@ -585,7 +585,18 @@ struct MeetingResultCanvas: View {
                     if let chapters = self.session.chapters, !chapters.isEmpty {
                         MeetingChaptersOverviewCard(chapters: chapters)
                     }
-                    MeetingSummaryView(session: self.session, isQuiescent: self.isQuiescent)
+                    MeetingSummaryView(
+                        session: self.session,
+                        isQuiescent: self.isQuiescent,
+                        onSelectTemplate: { sessionID, templateID in
+                            Task {
+                                _ = try? await AppServices.shared.meetingSessionCoordinator.setSummaryTemplate(
+                                    sessionID: sessionID,
+                                    templateID: templateID
+                                )
+                            }
+                        }
+                    )
                         .id(self.session.id)
                 case .notes:
                     MeetingNotesPane(notes: self.notes, minHeight: 320)

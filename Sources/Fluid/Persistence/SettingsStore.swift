@@ -2219,6 +2219,77 @@ final class SettingsStore: ObservableObject {
         }
     }
 
+    var meetingDriveSyncEnabled: Bool {
+        get {
+            if self.defaults.object(forKey: Keys.meetingDriveSyncEnabled) == nil { return true }
+            return self.defaults.bool(forKey: Keys.meetingDriveSyncEnabled)
+        }
+        set {
+            objectWillChange.send()
+            self.defaults.set(newValue, forKey: Keys.meetingDriveSyncEnabled)
+        }
+    }
+
+    var meetingDriveParentFolderID: String {
+        get {
+            let stored = self.defaults.string(forKey: Keys.meetingDriveParentFolderID)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return stored.isEmpty ? MeetingDriveSyncConfiguration.defaultAiscendFolderID : stored
+        }
+        set {
+            objectWillChange.send()
+            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.defaults.set(trimmed.isEmpty ? MeetingDriveSyncConfiguration.defaultAiscendFolderID : trimmed, forKey: Keys.meetingDriveParentFolderID)
+        }
+    }
+
+    var meetingDriveSubfolderName: String {
+        get {
+            self.defaults.string(forKey: Keys.meetingDriveSubfolderName) ?? MeetingDriveSyncConfiguration.defaultSubfolderName
+        }
+        set {
+            objectWillChange.send()
+            self.defaults.set(newValue.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Keys.meetingDriveSubfolderName)
+        }
+    }
+
+    var meetingDriveMirrorPath: String {
+        get {
+            self.defaults.string(forKey: Keys.meetingDriveMirrorPath) ?? ""
+        }
+        set {
+            objectWillChange.send()
+            self.defaults.set(newValue.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Keys.meetingDriveMirrorPath)
+        }
+    }
+
+    /// Number of days to keep full verbatim transcripts locally once verified synced to Google Drive.
+    /// Default is 60 days (2 months); 0 keeps all transcripts locally forever.
+    var meetingLocalCacheDays: Int {
+        get {
+            if self.defaults.object(forKey: Keys.meetingLocalCacheDays) == nil {
+                return MeetingDriveSyncConfiguration.defaultLocalCacheDays
+            }
+            return max(0, self.defaults.integer(forKey: Keys.meetingLocalCacheDays))
+        }
+        set {
+            objectWillChange.send()
+            self.defaults.set(max(0, newValue), forKey: Keys.meetingLocalCacheDays)
+        }
+    }
+
+    var meetingDriveSyncConfiguration: MeetingDriveSyncConfiguration {
+        MeetingDriveSyncConfiguration(
+            enabled: self.meetingDriveSyncEnabled,
+            parentFolderID: self.meetingDriveParentFolderID,
+            subfolderName: self.meetingDriveSubfolderName,
+            executorBaseURL: MeetingDriveSyncConfiguration.defaultExecutorBaseURL,
+            executorAccountID: nil,
+            mirrorDirectoryPath: self.meetingDriveMirrorPath.isEmpty ? nil : self.meetingDriveMirrorPath,
+            localCacheDays: self.meetingLocalCacheDays,
+            accountEmail: nil
+        )
+    }
+
     /// Which meeting transcription backend final processing should use.
     ///
     /// An absent preference resolves to the current production default. A stored value is handed
@@ -6310,6 +6381,11 @@ private extension SettingsStore {
         static let meetingRecordingDefaults = "MeetingRecordingDefaults"
         static let meetingRecentApplication = "MeetingRecentApplication"
         static let meetingAudioRetentionPolicy = "MeetingAudioRetentionPolicy"
+        static let meetingDriveSyncEnabled = "MeetingDriveSyncEnabled"
+        static let meetingDriveParentFolderID = "MeetingDriveParentFolderID"
+        static let meetingDriveSubfolderName = "MeetingDriveSubfolderName"
+        static let meetingDriveMirrorPath = "MeetingDriveMirrorPath"
+        static let meetingLocalCacheDays = "MeetingLocalCacheDays"
         static let meetingTranscriptionBackendID = "MeetingTranscriptionBackendID"
         static let fluidMeetEnabled = "FluidMeetEnabled"
         static let meetingAutoDetectEnabled = "MeetingAutoDetectEnabled"

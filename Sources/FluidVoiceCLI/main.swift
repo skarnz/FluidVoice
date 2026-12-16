@@ -42,6 +42,42 @@ if arguments.first == "mcp" {
     exit(0)
 }
 
+if arguments.first == "sync" {
+    let subArgs = Array(arguments.dropFirst())
+    let baseConfig = FluidServeSync.configurationFromAppPreferences(bundleIdentifier: enclosingAppBundleIdentifier())
+    let options: FluidServeSync.Options
+    do {
+        options = try FluidServeSync.parse(arguments: subArgs, baseConfiguration: baseConfig)
+    } catch let error as FluidServeSync.SyncCLIError {
+        let message = error.localizedDescription + "\n"
+        if case let .usage(text) = error, text == FluidServeSync.usage {
+            FileHandle.standardOutput.write(Data(message.utf8))
+            exit(0)
+        }
+        FileHandle.standardError.write(Data(message.utf8))
+        exit(2)
+    } catch {
+        FileHandle.standardError.write(Data((error.localizedDescription + "\n").utf8))
+        exit(1)
+    }
+
+    let semaphore = DispatchSemaphore(value: 0)
+    var exitStatus: Int32 = 0
+    Task {
+        do {
+            let output = try await FluidServeSync.execute(options: options)
+            FileHandle.standardOutput.write(Data((output + "\n").utf8))
+            exitStatus = 0
+        } catch {
+            FileHandle.standardError.write(Data(("Error: \(error.localizedDescription)\n").utf8))
+            exitStatus = 1
+        }
+        semaphore.signal()
+    }
+    semaphore.wait()
+    exit(exitStatus)
+}
+
 if arguments.first == "transcribe" {
     let subArgs = Array(arguments.dropFirst())
     let options: FluidServeTranscribe.Options

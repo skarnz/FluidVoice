@@ -13,26 +13,33 @@ nonisolated final class FluidServeMCPServer {
     static let serverVersion = "1.0.0"
 
     static let instructions =
-        "Locally recorded FluidVoice meetings captured on this Mac. Transcripts come from on-device speech recognition and speaker diarization. "
-        + "Typical flow: call list_meetings or search_transcripts to locate a meeting and timestamp, then get_transcript around it, "
-        + "get_meeting_notes for notes and saved summaries, and get_chapters for topic chapters with mm:ss spans. "
-        + "Everything is read-only and stays on this machine."
+        "Locally recorded FluidVoice meetings captured on this Mac, plus cloud-backed meetings synced via shared Google Drive. "
+        + "Transcripts come from on-device speech recognition and speaker diarization. "
+        + "Typical flow: call list_folders to see client folders, list_meetings or search_transcripts (optionally filtered by folder) "
+        + "to locate a meeting and timestamp, then get_transcript around it, get_meeting_notes for notes and saved summaries, "
+        + "and get_chapters for topic chapters with mm:ss spans."
 
     private let root: URL
     private let now: () -> Date
     private let timeZone: TimeZone
     private let fileManager: FileManager
+    private let driveConfiguration: MeetingDriveSyncConfiguration
+    private let driveTransport: (any MeetingDriveTransport)?
 
     init(
         root: URL = FluidServeMeetings.defaultRoot(),
         now: @escaping () -> Date = Date.init,
         timeZone: TimeZone = .current,
-        fileManager: FileManager = .default
+        fileManager: FileManager = .default,
+        driveConfiguration: MeetingDriveSyncConfiguration = FluidServeSync.configurationFromAppPreferences(),
+        driveTransport: (any MeetingDriveTransport)? = nil
     ) {
         self.root = root
         self.now = now
         self.timeZone = timeZone
         self.fileManager = fileManager
+        self.driveConfiguration = driveConfiguration
+        self.driveTransport = driveTransport
     }
 
     /// Runs the stdio JSON-RPC loop until stdin hits EOF.
@@ -185,6 +192,8 @@ nonisolated final class FluidServeMCPServer {
 
     private func callTool(name: String, arguments: [String: Any]) -> [String: Any] {
         switch name {
+        case "list_folders":
+            return self.toolListFolders(arguments)
         case "list_meetings":
             return self.toolListMeetings(arguments)
         case "search_transcripts":
@@ -198,6 +207,17 @@ nonisolated final class FluidServeMCPServer {
         default:
             return Self.toolError("Unknown tool: \(name)")
         }
+    }
+
+    private func toolListFolders(_ args: [String: Any]) -> [String: Any] {
+        let includeInProgress = (args["include_in_progress"] as? Bool) ?? true
+        return Self.toolSuccess(
+            FluidServeMeetings.foldersListing(
+                root: self.root,
+                includeInProgress: includeInProgress,
+                fileManager: self.fileManager
+            )
+        )
     }
 
     private func toolListMeetings(_ args: [String: Any]) -> [String: Any] {
@@ -222,11 +242,13 @@ nonisolated final class FluidServeMCPServer {
         }
 
         let includeInProgress = (args["include_in_progress"] as? Bool) ?? true
+        let folderFilter = (args["folder"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let limit = min(200, max(1, (args["limit"] as? Int) ?? 20))
         var entries = FluidServeMeetings.entries(
             root: self.root,
             since: sinceDate,
             until: untilDate,
+            folder: folderFilter,
             includeInProgress: includeInProgress,
             fileManager: self.fileManager
         )
@@ -251,6 +273,7 @@ nonisolated final class FluidServeMCPServer {
         let sinceDate = (args["since"] as? String).flatMap { Self.parseDateBound($0, endOfDay: false, now: now, timeZone: self.timeZone) }
         let untilDate = (args["until"] as? String).flatMap { Self.parseDateBound($0, endOfDay: true, now: now, timeZone: self.timeZone) }
         let includeInProgress = (args["include_in_progress"] as? Bool) ?? true
+        let folderFilter = (args["folder"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let fuzzy = (args["fuzzy"] as? Bool) ?? true
         let limit = min(50, max(1, (args["limit"] as? Int) ?? 10))
 
@@ -258,6 +281,7 @@ nonisolated final class FluidServeMCPServer {
             root: self.root,
             since: sinceDate,
             until: untilDate,
+            folder: folderFilter,
             includeInProgress: includeInProgress,
             fileManager: self.fileManager
         )
@@ -269,7 +293,23 @@ nonisolated final class FluidServeMCPServer {
             }
         }
 
-        let hits = FluidServeMeetings.search(query, in: entries, limit: limit, fuzzy: fuzzy)
+        // Hydrate evicted stubs that match by title/summary preview if a transport is configured,
+        // or surface saved summary/preview matches on archived meetings.
+        var hits = FluidServeMeetings.search(query, in: entries, limit: limit, fuzzy: fuzzy)
+        if hits.count < limit {
+            let foldedQuery = query.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+            let existingIDs = Set(hits.map(\.meeting.id))
+            for entry in entries where entry.meeting.isCloudArchived && !existingIDs.contains(entry.meeting.id) {
+                let preview = entry.meeting.cloudSync?.cachedSummaryPreview ?? ""
+                let titleMatch = entry.meeting.title.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: Locale(identifier: "en_US_POSIX")).contains(foldedQuery)
+                let previewMatch = preview.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: Locale(identifier: "en_US_POSIX")).contains(foldedQuery)
+                if titleMatch || previewMatch {
+                    let snippet = preview.isEmpty ? "[cloud-archived meeting — call get_transcript to fetch from Drive]" : "[cloud summary] \(preview)"
+                    hits.append(FluidServeMeetings.SearchHit(meeting: entry.meeting, line: snippet))
+                    if hits.count >= limit { break }
+                }
+            }
+        }
         guard !hits.isEmpty else {
             return Self.toolSuccess("No transcript or note passages matched \"\(query)\".")
         }
@@ -286,17 +326,42 @@ nonisolated final class FluidServeMCPServer {
         return Self.toolSuccess(lines.joined(separator: "\n"))
     }
 
+    /// Synchronously bridges on-demand Drive hydration for a locally evicted meeting stub.
+    private func hydratedEntryIfNeeded(_ entry: FluidServeMeetings.Entry) -> FluidServeMeetings.Entry {
+        guard entry.meeting.isCloudArchived, entry.meeting.turns.isEmpty else { return entry }
+        let root = self.root
+        let config = self.driveConfiguration
+        let transport = self.driveTransport
+        let fileManager = self.fileManager
+        let sessionID = entry.meeting.id
+        let semaphore = DispatchSemaphore(value: 0)
+        Task.detached(priority: .userInitiated) {
+            _ = try? await MeetingDriveSyncEngine.hydrate(
+                sessionID: sessionID,
+                meetingsRoot: root,
+                configuration: config,
+                transport: transport,
+                fileManager: fileManager
+            )
+            semaphore.signal()
+        }
+        _ = semaphore.wait(timeout: .now() + .seconds(15))
+        let refreshed = FluidServeMeetings.entries(root: self.root, includeInProgress: true, fileManager: self.fileManager)
+        return refreshed.first(where: { $0.meeting.id == sessionID }) ?? entry
+    }
+
     private func toolGetTranscript(_ args: [String: Any]) -> [String: Any] {
         guard let meetingID = (args["meeting_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !meetingID.isEmpty else {
             return Self.toolError("`meeting_id` is required.")
         }
         let entries = FluidServeMeetings.entries(root: self.root, includeInProgress: true, fileManager: self.fileManager)
-        let entry: FluidServeMeetings.Entry
+        var entry: FluidServeMeetings.Entry
         do {
             entry = try FluidServeMeetings.resolve(meetingID, in: entries)
         } catch {
             return Self.toolError(error.localizedDescription)
         }
+        entry = self.hydratedEntryIfNeeded(entry)
 
         let startRaw = args["start"] ?? args["from"]
         let endRaw = args["end"] ?? args["to"]
@@ -370,12 +435,13 @@ nonisolated final class FluidServeMCPServer {
             return Self.toolError("`meeting_id` is required.")
         }
         let entries = FluidServeMeetings.entries(root: self.root, includeInProgress: true, fileManager: self.fileManager)
-        let entry: FluidServeMeetings.Entry
+        var entry: FluidServeMeetings.Entry
         do {
             entry = try FluidServeMeetings.resolve(meetingID, in: entries)
         } catch {
             return Self.toolError(error.localizedDescription)
         }
+        entry = self.hydratedEntryIfNeeded(entry)
 
         var parts: [String] = [FluidServeMeetings.header(for: entry, timeZone: self.timeZone)]
         let notes = FluidServeMeetings.notes(of: entry.meeting)
@@ -399,12 +465,13 @@ nonisolated final class FluidServeMCPServer {
             return Self.toolError("`meeting_id` is required.")
         }
         let entries = FluidServeMeetings.entries(root: self.root, includeInProgress: true, fileManager: self.fileManager)
-        let entry: FluidServeMeetings.Entry
+        var entry: FluidServeMeetings.Entry
         do {
             entry = try FluidServeMeetings.resolve(meetingID, in: entries)
         } catch {
             return Self.toolError(error.localizedDescription)
         }
+        entry = self.hydratedEntryIfNeeded(entry)
 
         let header = FluidServeMeetings.header(for: entry, timeZone: self.timeZone)
         let chaptersText = FluidServeMeetings.chaptersText(for: entry.meeting)
@@ -483,6 +550,17 @@ nonisolated final class FluidServeMCPServer {
         let annotations: [String: Any] = ["readOnlyHint": true, "openWorldHint": false]
         return [
             [
+                "name": "list_folders",
+                "description": "List configured client/project meeting folders with IDs, display names, domain auto-match rules, and meeting counts.",
+                "annotations": annotations,
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "include_in_progress": ["type": "boolean", "description": "Include active recordings in counts (default true)."],
+                    ],
+                ],
+            ],
+            [
                 "name": "list_meetings",
                 "description": "List recorded FluidVoice meetings newest first with id, title, date, duration, speaker count, and saved summaries.",
                 "annotations": annotations,
@@ -491,6 +569,7 @@ nonisolated final class FluidServeMCPServer {
                     "properties": [
                         "since": ["type": "string", "description": "Earliest time: YYYY-MM-DD, ISO-8601, today, yesterday, 7d, or 24h."],
                         "until": ["type": "string", "description": "Latest time bound."],
+                        "folder": ["type": "string", "description": "Filter by folder name, folder ID, or 'unfiled'."],
                         "query": ["type": "string", "description": "Words that must appear in the meeting title."],
                         "limit": ["type": "integer", "description": "Max meetings to return (default 20, max 200)."],
                         "include_in_progress": ["type": "boolean", "description": "Include an active recording (default true)."],
@@ -508,6 +587,7 @@ nonisolated final class FluidServeMCPServer {
                         "query": ["type": "string", "description": "Words or quoted phrase to find."],
                         "since": ["type": "string"],
                         "until": ["type": "string"],
+                        "folder": ["type": "string", "description": "Optional folder name, folder ID, or 'unfiled' to scope search."],
                         "meeting_id": ["type": "string", "description": "Optional meeting id (or prefix / latest) to scope search."],
                         "limit": ["type": "integer", "description": "Max passages to return (default 10, max 50)."],
                         "fuzzy": ["type": "boolean", "description": "Allow prefix and small spelling tolerances (default true)."],
