@@ -473,7 +473,7 @@ nonisolated final class FluidServeMCPServer {
     }
 
     private static func encodeJSON(_ object: [String: Any]) -> String {
-        guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]),
+        guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes]),
               let string = String(data: data, encoding: .utf8)
         else { return "{}" }
         return string

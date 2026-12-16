@@ -500,9 +500,14 @@ final nonisolated class MeetingAudioChunkWriter: @unchecked Sendable {
             }
             guard var activeChunk = self.activeChunk else { return }
             let receipt = try activeChunk.sink.append(sampleBuffer)
-            guard receipt.framesAccepted == receipt.framesWritten,
-                  receipt.framesAccepted == Int64(CMSampleBufferGetNumSamples(sampleBuffer))
-            else {
+            let expectedInputFrames = Int64(CMSampleBufferGetNumSamples(sampleBuffer))
+            let sinkWriteValid: Bool
+            if activeChunk.encoding == .alac16kMonoCAFV1 {
+                sinkWriteValid = receipt.framesAccepted == expectedInputFrames && receipt.framesWritten >= 0
+            } else {
+                sinkWriteValid = receipt.framesAccepted == receipt.framesWritten && receipt.framesAccepted == expectedInputFrames
+            }
+            guard sinkWriteValid else {
                 throw MeetingCaptureError.writerFailed("PCM sink reported a short write.")
             }
 

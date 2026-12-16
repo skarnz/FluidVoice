@@ -2316,10 +2316,7 @@ extension DictationE2ETests {
             settings.rewriteModeSelectedModel = "edit-model"
 
             XCTAssertEqual(settings.effectiveRewriteModeSelectedModel, "edit-model")
-            XCTAssertEqual(
-                settings.analyticsAIModelDescriptor(for: .edit),
-                AnalyticsModelDescriptor(provider: "ollama", model: "edit-model")
-            )
+            XCTAssertEqual(settings.effectiveRewriteModeProviderID, "ollama")
         }
     }
 

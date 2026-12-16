@@ -94,6 +94,8 @@ final class MeetingPCMStoragePolicyTests: XCTestCase {
         let finalizedMic = await micWriter.stop()
         let finalizedApp = await appWriter.stop()
 
+        XCTAssertNil(finalizedMic.health.detail, "mic writer error: \(finalizedMic.health.detail ?? "")")
+        XCTAssertNil(finalizedApp.health.detail, "app writer error: \(finalizedApp.health.detail ?? "")")
         let micChunk = try XCTUnwrap(finalizedMic.chunks.first)
         let appChunk = try XCTUnwrap(finalizedApp.chunks.first)
         XCTAssertEqual(micChunk.captureAnalysisAsset?.encoding, .alac16kMonoCAFV1)
@@ -129,34 +131,40 @@ final class MeetingPCMStoragePolicyTests: XCTestCase {
         let microphone = MeetingMicrophoneIdentity(captureDeviceID: "mic", displayName: "Mic")
         let configuration = MeetingCaptureConfiguration(mode: .inRoom, title: "Weekly Sync", microphone: microphone)
         let timebase = MeetingTimebaseMetadata(startedHostTime: 0, machTimebaseNumerator: 1, machTimebaseDenominator: 1, firstPresentationTime: nil)
-        var session = MeetingSession(configuration: configuration, timebase: timebase)
-        session.state = .completed
-        session.endedAt = Date().addingTimeInterval(-10)
-        session.notes = "Important decisions here"
-        session.transcript = [
-            MeetingTranscriptSegment(
-                id: UUID(),
-                speakerID: nil,
-                speakerLabel: "Speaker 1",
-                text: "Let's ship this today.",
-                startTime: 0,
-                endTime: 2,
-                source: .microphone
-            ),
-        ]
-        let sessionDir = try await store.ensureSessionDirectory(for: session.id)
+        let micTrackID = UUID()
+        let startedAt = Date().addingTimeInterval(-120)
+        var session = MeetingSession(configuration: configuration, startedAt: startedAt, timebase: timebase)
+        try await store.create(session)
+        let sessionDir = try await store.sessionDirectory(for: session.id)
         let trackFile = sessionDir.appendingPathComponent("tracks/microphone/000000.caf")
         try FileManager.default.createDirectory(at: trackFile.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data(repeating: 0xAA, count: 4096).write(to: trackFile)
+        session.state = .completed
+        session.endedAt = Date().addingTimeInterval(-10)
+        session.notes = "Important decisions here"
+        session.transcriptSegments = [
+            MeetingTranscriptSegment(
+                id: UUID(),
+                start: MeetingMediaTime(value: 0, timescale: 1),
+                end: MeetingMediaTime(value: 2, timescale: 1),
+                sourceTrackID: micTrackID,
+                speakerID: nil,
+                text: "Let's ship this today.",
+                revision: 0,
+                status: .final,
+                overlap: .none,
+                completeness: .complete
+            ),
+        ]
         session.audioTracks = [
             MeetingAudioTrack(
-                id: UUID(),
+                id: micTrackID,
                 kind: .microphone,
                 sourceIdentifier: "mic",
                 sourceDisplayName: "Mic",
                 format: nil,
                 timebase: timebase,
-                health: .stopped,
+                health: MeetingTrackHealth(status: .stopped, lastPresentationTime: nil, lastSampleAt: nil, level: 0, droppedSampleCount: 0, detail: nil),
                 chunks: [
                     MeetingAudioChunk(
                         id: UUID(),
@@ -178,10 +186,11 @@ final class MeetingPCMStoragePolicyTests: XCTestCase {
         await MeetingSessionCoordinator.sweepExpiredAudioOnStartup(store: store, policy: .afterTranscription)
 
         XCTAssertFalse(FileManager.default.fileExists(atPath: trackFile.path), "raw audio must be purged")
-        let reloaded = try await store.load(id: session.id)
+        let loaded = try await store.load(id: session.id)
+        let reloaded = try XCTUnwrap(loaded)
         XCTAssertNotNil(reloaded.retention.audioDeletedAt)
         XCTAssertEqual(reloaded.notes, "Important decisions here")
-        XCTAssertEqual(reloaded.transcript.first?.text, "Let's ship this today.")
+        XCTAssertEqual(reloaded.transcriptSegments.first?.text, "Let's ship this today.")
         XCTAssertTrue(reloaded.audioTracks.allSatisfy(\.chunks.isEmpty))
     }
 

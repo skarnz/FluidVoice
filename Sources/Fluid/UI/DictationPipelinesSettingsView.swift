@@ -100,7 +100,7 @@ struct DictationPipelinesSettingsSection: View {
                                 Text(pipeline.name)
                                     .fluidText(.rowTitle)
                                 Text("\(pipeline.targetKind.displayName)\(pipeline.targetIdentifier.isEmpty ? "" : ": \(pipeline.targetIdentifier)") · \(pipeline.steps.count) step\(pipeline.steps.count == 1 ? "" : "s")")
-                                    .fluidText(.caption)
+                                    .fluidText(.label)
                                     .foregroundStyle(self.theme.look.secondaryText)
                             }
                             Spacer()

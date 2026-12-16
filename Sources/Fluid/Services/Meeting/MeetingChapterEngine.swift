@@ -437,7 +437,7 @@ nonisolated enum MeetingChapterEngine {
     }
 
     private static func formattedLine(_ segment: MeetingTranscriptSegment, in session: MeetingSession) -> String {
-        let speaker = MeetingTranscriptExporter.speakerLabel(for: segment, in: session)
+        let speaker = MeetingTranscriptExporter.speakerLabel(for: segment, in: session, speakerNames: [:])
         return "[\(Self.clock(segment.start.seconds))] \(speaker): \(segment.text)"
     }
 

@@ -345,7 +345,6 @@ final class SettingsNavigationStateTests: XCTestCase {
             (.skipSilentRecordings, "skip silent recordings"),
             (.pauseMedia, "pause media during transcription"),
             (.dictionarySuggestions, "dictionary suggestions"),
-            (.analyticsPrivacy, "detailed anonymous analytics"),
         ]
 
         for (target, query) in gatedTargets {

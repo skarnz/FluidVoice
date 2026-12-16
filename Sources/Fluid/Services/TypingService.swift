@@ -1093,6 +1093,7 @@ final class TypingService {
         case direct
         case clipboard
         case clipboardFallback = "clipboard_fallback"
+        case notAttempted = "not_attempted"
     }
 
     private func recordInsertionLatency(

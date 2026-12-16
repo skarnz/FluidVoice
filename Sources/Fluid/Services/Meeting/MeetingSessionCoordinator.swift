@@ -1676,9 +1676,6 @@ final class MeetingSessionCoordinator: ObservableObject {
         else {
             throw MeetingCoordinatorError.activityInProgress
         }
-        if self.isSweepingExpiredAudio {
-            await self.waitForActiveSweepIfNeeded()
-        }
         guard !self.isMutatingSession else {
             throw MeetingCoordinatorError.maintenanceInProgress
         }
@@ -3023,7 +3020,7 @@ extension MeetingSessionCoordinator {
             )
             guard let self, !Task.isCancelled, !chapters.isEmpty else { return }
             do {
-                var latest = try await self.store.load(id: sessionID)
+                guard var latest = try await self.store.load(id: sessionID) else { return }
                 latest.chapters = chapters
                 latest.updatedAt = Date()
                 try await self.store.save(latest)

@@ -3934,13 +3934,10 @@ struct ContentView: View {
     ) {
         guard route == .normal else { return }
         let readyMilliseconds = Int(((readyAt - pipelineStartedAt) * 1000).rounded())
+        let asrPart = transcriptionDurationMilliseconds.map { "\($0)ms" } ?? "n/a"
+        let aiPart = aiProcessingDurationMilliseconds.map { "\($0)ms" } ?? "n/a"
         DebugLogger.shared.info(
-            DictationPerformanceLogSummary.line(
-                asrMilliseconds: transcriptionDurationMilliseconds,
-                aiMilliseconds: aiProcessingDurationMilliseconds,
-                readyMilliseconds: readyMilliseconds,
-                outcome: outcome
-            ),
+            "DICTATION_PERF outcome=\(outcome) asr=\(asrPart) ai=\(aiPart) ready=\(readyMilliseconds)ms",
             source: "AppBenchmark"
         )
     }
