@@ -899,7 +899,7 @@ final class TypingService {
         }
         onBeforeDispatch?()
         let result: TextDeliveryResult
-        let deliveryPath: AnalyticsInsertionPath
+        let deliveryPath: InsertionDeliveryPath
         var dispatchedAt: TimeInterval?
         if usesClipboard {
             deliveryPath = .clipboard
@@ -1089,31 +1089,23 @@ final class TypingService {
         DebugLogger.shared.benchmark("TYPING_BENCH", message: message(), source: "TypingBenchmark")
     }
 
+    private enum InsertionDeliveryPath: String {
+        case direct
+        case clipboard
+        case clipboardFallback = "clipboard_fallback"
+    }
+
     private func recordInsertionLatency(
-        path: AnalyticsInsertionPath,
+        path: InsertionDeliveryPath,
         result: TextDeliveryResult,
         requestedAt: TimeInterval,
-        textReadyAt: TimeInterval?,
-        toggleStopRequestedAt: TimeInterval?,
+        textReadyAt _: TimeInterval?,
+        toggleStopRequestedAt _: TimeInterval?,
         completedAt: TimeInterval = ProcessInfo.processInfo.systemUptime
     ) {
         DebugLogger.shared.info(
             "TEXT_DELIVERY path=\(path.rawValue) result=\(String(describing: result)) elapsedMs=\(max(0, Self.elapsedMs(from: requestedAt, to: completedAt)))",
             source: "TypingService"
-        )
-        guard let outcome = Self.analyticsOutcome(for: result) else { return }
-        let isClipboardDispatch = outcome == .dispatched &&
-            (path == .clipboard || path == .clipboardFallback)
-        AnalyticsService.shared.recordInsertionLatency(
-            path: path,
-            outcome: outcome,
-            requestMilliseconds: max(0, Self.elapsedMs(from: requestedAt, to: completedAt)),
-            readyMilliseconds: textReadyAt.map {
-                max(0, Self.elapsedMs(from: $0, to: completedAt))
-            },
-            toggleStopMilliseconds: isClipboardDispatch ? toggleStopRequestedAt.map {
-                max(0, Self.elapsedMs(from: $0, to: completedAt))
-            } : nil
         )
     }
 
@@ -1144,27 +1136,6 @@ final class TypingService {
                 }
                 let completedVerdict = verdict
                 await MainActor.run { evidence.verified(completedVerdict) }
-            }
-        }
-    }
-
-    private static func analyticsOutcome(for result: TextDeliveryResult) -> AnalyticsInsertionOutcome? {
-        switch result {
-        case .cancelled:
-            nil
-        case .commandPosted:
-            .dispatched
-        case let .recoverableFailure(failure):
-            switch failure {
-            case .emptyText: .emptyText
-            case .accessibilityNotTrusted: .accessibilityNotTrusted
-            case .clipboardSnapshotFailed: .clipboardSnapshotFailed
-            case .clipboardWriteFailed: .clipboardWriteFailed
-            case .pasteCommandFailed: .pasteCommandFailed
-            case .targetUnavailable: .targetUnavailable
-            case .targetRestoreFailed: .targetRestoreFailed
-            case .noEditableTarget: .noEditableTarget
-            case .pasteNotLanded: .pasteNotLanded
             }
         }
     }

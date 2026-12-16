@@ -20,7 +20,6 @@ enum SettingsSearchTarget: Hashable {
     case accentColor
     case transcriptionSounds
     case automaticUpdates
-    case analyticsPrivacy
 
     case dictation
     case shortcuts
@@ -91,7 +90,6 @@ enum SettingsSearchTarget: Hashable {
 
         case .dictation,
              .transcriptionSounds,
-             .analyticsPrivacy,
              .microphonePermission,
              .copyToClipboard,
              .textInsertionMode,
@@ -210,8 +208,7 @@ struct SettingsSearchAvailability {
              .usageStreak,
              .skipSilentRecordings,
              .pauseMedia,
-             .dictionarySuggestions,
-             .analyticsPrivacy:
+             .dictionarySuggestions:
             return self.accessibilityEnabled
         case .audioStorage:
             return self.accessibilityEnabled &&
@@ -269,11 +266,6 @@ enum SettingsSearchIndex {
             target: .automaticUpdates,
             title: "Automatic Updates",
             terms: ["beta releases check for updates release notes rollback previous builds version popup pop-ups notifications update available"]
-        ),
-        .init(
-            target: .analyticsPrivacy,
-            title: "Share Detailed Anonymous Analytics",
-            terms: ["Analytics Privacy what we collect telemetry data active use weekly opt out"]
         ),
 
         .init(target: .dictation, title: "Dictation", terms: ["typing transcription keyboard preferences"]),

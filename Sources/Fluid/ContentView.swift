@@ -1088,7 +1088,7 @@ struct ContentView: View {
         return nil
     }
 
-    // MARK: - Analytics helpers
+    // MARK: - Model info helpers
 
     private func currentDictationAIModelInfo(
         dictationSlot: SettingsStore.DictationShortcutSlot? = nil,
@@ -1110,27 +1110,6 @@ struct ContentView: View {
             provider: selectedModel.provider.rawValue.lowercased(),
             model: selectedModel.rawValue
         )
-    }
-
-    private func recordDictationUsage(
-        shouldUseAI: Bool,
-        dictationSlot: SettingsStore.DictationShortcutSlot?,
-        appBundleID: String,
-        snapshot: DictationStopSnapshot? = nil
-    ) -> (provider: String?, model: String?) {
-        let postProcessing = snapshot.map { (provider: Optional($0.route.providerKey), model: Optional($0.route.model)) } ?? self.currentDictationAIModelInfo(
-            dictationSlot: dictationSlot,
-            appBundleID: appBundleID
-        )
-        AnalyticsService.shared.recordUsage(
-            mode: .dictation,
-            transcriptionModel: self.settings.selectedSpeechModel.analyticsDescriptor,
-            aiModel: shouldUseAI ? AnalyticsModelDescriptor(
-                provider: postProcessing.provider ?? "unknown",
-                model: postProcessing.model ?? "unknown"
-            ) : nil
-        )
-        return postProcessing
     }
 
     // MARK: - Mode Transition Handler
@@ -3264,16 +3243,6 @@ struct ContentView: View {
             // preview before the existing empty-result dismissal path runs.
             NotchOverlayManager.shared.updateTranscriptionText("")
             DebugLogger.shared.debug("Transcription returned empty text", source: "ContentView")
-            if isOnboardingTryout {
-                if self.asr.lastStopOutcome == .failed {
-                    AnalyticsService.shared.recordOnboardingTryoutAttemptResult(
-                        outcome: .error,
-                        failureStage: .transcription
-                    )
-                } else {
-                    AnalyticsService.shared.recordOnboardingTryoutAttemptResult(outcome: .empty)
-                }
-            }
             if route == .normal, !wasRewriteMode, !wasCommandMode, !promptTest.isActive {
                 self.recordEmptyDictationPerformance(startedAt: pipelineStartedAt, asrMs: transcriptionDurationMilliseconds)
             }
@@ -3305,11 +3274,6 @@ struct ContentView: View {
                 return
             }
             DebugLogger.shared.info("Processing rewrite instruction (\(transcribedText.count) chars)", source: "ContentView")
-            AnalyticsService.shared.recordModelUsage(
-                role: .transcription,
-                mode: .edit,
-                descriptor: self.settings.selectedSpeechModel.analyticsDescriptor
-            )
             let appInfo = self.recordingAppInfo ?? self.getCurrentAppInfo()
             await self.processRewriteWithVoiceInstruction(transcribedText, appInfo: appInfo, lifecycleID: expectedOverlayLifecycleID)
             return
@@ -3319,11 +3283,6 @@ struct ContentView: View {
         if wasCommandMode {
             guard !cancelledAtASRStop else { return }
             DebugLogger.shared.info("Processing command (\(transcribedText.count) chars)", source: "ContentView")
-            AnalyticsService.shared.recordModelUsage(
-                role: .transcription,
-                mode: .command,
-                descriptor: self.settings.selectedSpeechModel.analyticsDescriptor
-            )
             await self.processCommandWithVoice(transcribedText, lifecycleID: expectedOverlayLifecycleID)
             return
         }
@@ -3481,10 +3440,6 @@ struct ContentView: View {
            self.isOnboardingVoicePlaygroundStepActive,
            !finalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         {
-            AnalyticsService.shared.finishOnboardingTryout(
-                outcome: .success,
-                failureStage: aiFallbackReason == nil ? nil : .postProcessing
-            )
             self.settings.onboardingPlaygroundValidated = true
             self.settings.playgroundUsed = true
             self.playgroundUsed = true
@@ -3522,24 +3477,16 @@ struct ContentView: View {
         let isFluidFrontmost = stopSnapshot
             .map { $0.target?.pid == ProcessInfo.processInfo.processIdentifier } ?? (NSWorkspace.shared.frontmostApplication?.bundleIdentifier == Bundle.main.bundleIdentifier)
 
-        // Persist analytics & history on the next run-loop turn after Cmd+V and overlay
+        // Persist history on the next run-loop turn after Cmd+V and overlay
         // dismissal so UI/disk work never delays the alpha-0 transaction commit or paste.
         var didPersistDictationSideEffects = false
         let runCompletedDictationSideEffects = {
-            _ = self.recordDictationUsage(
-                shouldUseAI: shouldUseAI,
-                dictationSlot: activeDictationSlot,
-                appBundleID: appInfo.bundleId,
-                snapshot: stopSnapshot
-            )
             self.recordCompletedDictationPerformance(
                 route: route,
                 pipelineStartedAt: pipelineStartedAt,
                 readyAt: finalTextReadyAt,
                 transcriptionDurationMilliseconds: transcriptionDurationMilliseconds,
                 aiProcessingDurationMilliseconds: aiProcessingDurationMilliseconds,
-                fluidModel: AnalyticsFluidIntelligenceModel(modelID: postProcessingModel),
-                tokensPerSecond: aiTokensPerSecond,
                 outcome: aiFallbackReason == nil ? "success" : "ai_fallback"
             )
             if shouldPersistOutputs, !sendsExistingDraft, SettingsStore.shared.saveTranscriptionHistory {
@@ -3963,8 +3910,6 @@ struct ContentView: View {
         readyAt: TimeInterval = ProcessInfo.processInfo.systemUptime,
         transcriptionDurationMilliseconds: Int?,
         aiProcessingDurationMilliseconds: Int?,
-        fluidModel: AnalyticsFluidIntelligenceModel?,
-        tokensPerSecond: Double?,
         outcome: String
     ) {
         guard route == .normal else { return }
@@ -3978,10 +3923,6 @@ struct ContentView: View {
             ),
             source: "AppBenchmark"
         )
-        AnalyticsService.shared.recordBetaDictationPerformance(
-            fluidModel: fluidModel,
-            tokensPerSecond: tokensPerSecond
-        )
     }
 
     private func recordEmptyDictationPerformance(startedAt: TimeInterval, asrMs: Int?) {
@@ -3990,8 +3931,6 @@ struct ContentView: View {
             pipelineStartedAt: startedAt,
             transcriptionDurationMilliseconds: asrMs,
             aiProcessingDurationMilliseconds: nil,
-            fluidModel: nil,
-            tokensPerSecond: nil,
             outcome: self.asr.lastStopOutcome == .failed ? "asr_failed" : "empty"
         )
     }
@@ -5562,12 +5501,8 @@ struct ContentView: View {
                     await self.stopAndProcessTranscription(route: .historyOnly)
                 }
             } else {
-                let isOnboardingTryout = self.isOnboardingVoicePlaygroundStepActive
                 Task {
                     await self.asr.stopWithoutTranscription()
-                    if isOnboardingTryout {
-                        AnalyticsService.shared.recordOnboardingTryoutAttemptResult(outcome: .cancelled)
-                    }
                 }
                 if self.activeRecordingMode == .edit || self.isRecordingForRewrite {
                     self.rewriteModeService.clearState()
@@ -5699,28 +5634,6 @@ extension ContentView {
         DebugLogger.shared.debug(line, source: "ContentView")
     }
 
-    private func customPromptAnalyticsProperties(promptSource: String, overrideEmpty: Bool?) -> [String: Any] {
-        let providerID = SettingsStore.shared.selectedProviderID
-        let providerKey = self.providerKey(for: providerID)
-        let selectedModel = SettingsStore.shared.selectedModelByProvider[providerKey] ?? SettingsStore.shared.selectedModel ?? ""
-        let isCustomProvider = !ModelRepository.shared.isBuiltIn(providerID)
-        let providerName = isCustomProvider ? "Custom Provider" : ModelRepository.shared.displayName(for: providerID)
-
-        var properties: [String: Any] = [
-            "prompt_source": promptSource,
-            "provider_id": isCustomProvider ? "custom" : providerID,
-            "provider_name": providerName,
-            "provider_type": isCustomProvider ? "custom" : "built_in",
-        ]
-        if !selectedModel.isEmpty {
-            properties["model"] = isCustomProvider ? "custom" : selectedModel
-        }
-        if let overrideEmpty {
-            properties["override_empty"] = overrideEmpty
-        }
-        return properties
-    }
-
     private func isLocalEndpoint(_ urlString: String) -> Bool {
         ModelRepository.shared.isLocalEndpoint(urlString)
     }
@@ -5805,7 +5718,6 @@ extension ContentView {
     private func beginDictationRecording(
         for slot: SettingsStore.DictationShortcutSlot,
         mode: ActiveRecordingMode,
-        startMethod: AnalyticsOnboardingTryoutStartMethod = .hotkey,
         autoSend: Bool = false
     ) -> Task<Void, Never>? {
         guard self.canBeginDictationRecording() else { return nil }
@@ -5840,10 +5752,6 @@ extension ContentView {
         guard !self.asr.isRunningOrStarting else {
             self.appBench("asr_start_skipped reason=already_running_or_starting")
             return nil
-        }
-        let isOnboardingTryout = self.isOnboardingVoicePlaygroundStepActive && mode == .dictate
-        if isOnboardingTryout {
-            AnalyticsService.shared.recordOnboardingTryoutAttemptStarted(startMethod: startMethod)
         }
         self.advanceOverlayLifecycle()
         if self.asr.micStatus == .authorized {
@@ -5881,12 +5789,6 @@ extension ContentView {
                 }
                 self.cancelDictationContextCapture()
                 self.menuBarManager.hideRecordingOverlayImmediately(reason: "asr_start_failed")
-                if isOnboardingTryout {
-                    AnalyticsService.shared.recordOnboardingTryoutAttemptResult(
-                        outcome: .error,
-                        failureStage: .audioStart
-                    )
-                }
             }
             DebugLogger.shared.benchmark(
                 "APP_BENCH",

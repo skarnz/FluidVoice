@@ -63,11 +63,6 @@ final class UserDefaults {
     func defaultBaseURL(for provider: String) -> String { "" }
 }
 
-@MainActor final class AnalyticsService {
-    static let shared = AnalyticsService()
-    func recordUsage(mode: SettingsStore.Mode, aiModel: String) {}
-}
-
 @MainActor final class MeetingSummaryActivityCoordinator {
     static let shared = MeetingSummaryActivityCoordinator()
     private var processing = Set<UUID>()

@@ -1116,7 +1116,6 @@ final class ASRService: ObservableObject {
     private var ensureReadyOperationID: UUID?
     private var modelDownloadTask: Task<Void, Error>?
     private var modelDownloadOperationID: UUID?
-    private var modelDownloadAnalyticsStates: [UUID: ModelDownloadAnalyticsState] = [:]
     private var modelExistenceCheckID: UUID?
 
     @Published private(set) var deletingModelID: String?
@@ -1414,7 +1413,6 @@ final class ASRService: ObservableObject {
     ///   - progressHandler: Optional callback for download progress (0.0 to 1.0)
     func downloadModel(
         _ model: SettingsStore.SpeechModel,
-        source: AnalyticsModelDownloadSource = .settings,
         updateWeights: Bool = false,
         fastModeSetup: CohereV2SpeechModelCatalog.FastModeSetup? = nil,
         progressHandler: ((Double) -> Void)?
@@ -1485,10 +1483,7 @@ final class ASRService: ObservableObject {
                         self.applyModelPreparationProgress(
                             progress,
                             updatesActiveModelState: false,
-                            externalProgressHandler: progressHandler,
-                            analyticsOperationID: operationID,
-                            analyticsDescriptor: model.analyticsDescriptor,
-                            analyticsSource: source
+                            externalProgressHandler: progressHandler
                         )
                     }
                 })
@@ -1534,9 +1529,7 @@ final class ASRService: ObservableObject {
                 // the normal deferred reset then retires the old active checkpoint.
                 self.providerResetPending = true
             }
-            self.finishModelDownloadAnalytics(operationID: operationID, outcome: .succeeded)
         } catch is CancellationError {
-            self.finishModelDownloadAnalytics(operationID: operationID, outcome: .cancelled)
             throw CancellationError()
         } catch {
             if updateWeights, SettingsStore.shared.selectedSpeechModel == model,
@@ -1545,7 +1538,6 @@ final class ASRService: ObservableObject {
             {
                 self.providerResetPending = true
             }
-            self.finishModelDownloadAnalytics(operationID: operationID, outcome: .failed)
             throw error
         }
     }
@@ -6511,16 +6503,7 @@ final class ASRService: ObservableObject {
 
     // Audio tap processing is handled by AudioCapturePipeline (thread-safe).
 
-    func ensureAsrReady() async throws {
-        try await self.ensureAsrReady(source: .automatic, progressHandler: nil)
-    }
-
-    func ensureAsrReady(progressHandler: ((Double) -> Void)?) async throws {
-        try await self.ensureAsrReady(source: .automatic, progressHandler: progressHandler)
-    }
-
     func ensureAsrReady(
-        source: AnalyticsModelDownloadSource,
         progressHandler: ((Double) -> Void)? = nil
     ) async throws {
         try Task.checkCancellation()
@@ -6592,7 +6575,6 @@ final class ASRService: ObservableObject {
             try await self.performEnsureAsrReady(
                 provider: provider,
                 operationID: operationID,
-                analyticsSource: source,
                 externalProgressHandler: progressHandler
             )
         }
@@ -6636,7 +6618,6 @@ final class ASRService: ObservableObject {
     private func performEnsureAsrReady(
         provider: TranscriptionProvider,
         operationID: UUID,
-        analyticsSource: AnalyticsModelDownloadSource,
         externalProgressHandler: ((Double) -> Void)? = nil
     ) async throws {
         guard self.ensureReadyOperationID == operationID else { throw CancellationError() }
@@ -6731,10 +6712,7 @@ final class ASRService: ObservableObject {
                         self.applyModelPreparationProgress(
                             progress,
                             updatesActiveModelState: true,
-                            externalProgressHandler: externalProgressHandler,
-                            analyticsOperationID: operationID,
-                            analyticsDescriptor: SettingsStore.shared.selectedSpeechModel.analyticsDescriptor,
-                            analyticsSource: analyticsSource
+                            externalProgressHandler: externalProgressHandler
                         )
                     }
                 }
@@ -6763,16 +6741,14 @@ final class ASRService: ObservableObject {
 
             self.isAsrReady = true
             if !SettingsStore.shared.onboardingCompleted,
-               SettingsStore.shared.analyticsOnboardingOrigin == .firstRun
+               SettingsStore.shared.isFirstRunOnboarding
             {
                 DebugLogger.shared.info("Voice model ready; requesting FI prefetch", source: "OnboardingAI")
                 OnboardingAISetupController.live.prefetch()
             }
             self.isCancellingModelPreparation = false
             self.refreshWordBoostStatus()
-            self.finishModelDownloadAnalytics(operationID: operationID, outcome: .succeeded)
         } catch is CancellationError {
-            self.finishModelDownloadAnalytics(operationID: operationID, outcome: .cancelled)
             DebugLogger.shared.info("ASR initialization cancelled", source: "ASRService")
             if provider.shouldClearCacheAfterCancellation,
                provider.modelsExistOnDisk() == false
@@ -6797,7 +6773,6 @@ final class ASRService: ObservableObject {
             throw CancellationError()
         } catch {
             if !ParakeetArchiveDownloader.isCleanupFailure(error), Task.isCancelled || Self.isModelPreparationCancellation(error) {
-                self.finishModelDownloadAnalytics(operationID: operationID, outcome: .cancelled)
                 if provider.shouldClearCacheAfterCancellation,
                    provider.modelsExistOnDisk() == false
                 {
@@ -6813,7 +6788,6 @@ final class ASRService: ObservableObject {
                 }
                 throw CancellationError()
             }
-            self.finishModelDownloadAnalytics(operationID: operationID, outcome: .failed)
             DebugLogger.shared.error("ASR initialization failed with error: \(error)", source: "ASRService")
             DebugLogger.shared.error("Error details: \(error.localizedDescription)", source: "ASRService")
             if self.ensureReadyOperationID == operationID {
@@ -6829,10 +6803,7 @@ final class ASRService: ObservableObject {
     private func applyModelPreparationProgress(
         _ progress: ModelPreparationProgress,
         updatesActiveModelState: Bool,
-        externalProgressHandler: ((Double) -> Void)?,
-        analyticsOperationID: UUID? = nil,
-        analyticsDescriptor: AnalyticsModelDescriptor? = nil,
-        analyticsSource: AnalyticsModelDownloadSource = .automatic
+        externalProgressHandler: ((Double) -> Void)?
     ) {
         switch progress.phase {
         case .preparingDownload:
@@ -6842,13 +6813,6 @@ final class ASRService: ObservableObject {
                 self.isLoadingModel = false
             }
         case .downloading:
-            if let analyticsOperationID, let analyticsDescriptor {
-                self.beginModelDownloadAnalytics(
-                    operationID: analyticsOperationID,
-                    descriptor: analyticsDescriptor,
-                    source: analyticsSource
-                )
-            }
             self.downloadProgress = progress.fractionCompleted
             if updatesActiveModelState {
                 self.isDownloadingModel = true
@@ -6858,18 +6822,12 @@ final class ASRService: ObservableObject {
                 externalProgressHandler?(fraction)
             }
         case .optimizing:
-            if let analyticsOperationID {
-                self.finishModelDownloadAnalytics(operationID: analyticsOperationID, outcome: .succeeded)
-            }
             self.downloadProgress = nil
             if updatesActiveModelState {
                 self.isDownloadingModel = true
                 self.isLoadingModel = false
             }
         case .loading:
-            if let analyticsOperationID {
-                self.finishModelDownloadAnalytics(operationID: analyticsOperationID, outcome: .succeeded)
-            }
             self.downloadProgress = nil
             if updatesActiveModelState {
                 self.isDownloadingModel = false
@@ -6881,44 +6839,6 @@ final class ASRService: ObservableObject {
         if progress.phase == .optimizing || progress.phase == .loading {
             self.setupProgress = progress.fractionCompleted
         }
-    }
-
-    private struct ModelDownloadAnalyticsState {
-        let descriptor: AnalyticsModelDescriptor
-        let source: AnalyticsModelDownloadSource
-        let startedAt: Date
-    }
-
-    private func beginModelDownloadAnalytics(
-        operationID: UUID,
-        descriptor: AnalyticsModelDescriptor,
-        source: AnalyticsModelDownloadSource
-    ) {
-        guard self.modelDownloadAnalyticsStates[operationID] == nil else { return }
-        self.modelDownloadAnalyticsStates[operationID] = ModelDownloadAnalyticsState(
-            descriptor: descriptor,
-            source: source,
-            startedAt: Date()
-        )
-        AnalyticsService.shared.recordModelDownloadStarted(
-            id: operationID,
-            descriptor: descriptor,
-            source: source
-        )
-    }
-
-    private func finishModelDownloadAnalytics(
-        operationID: UUID,
-        outcome: AnalyticsModelDownloadOutcome
-    ) {
-        guard let state = self.modelDownloadAnalyticsStates.removeValue(forKey: operationID) else { return }
-        AnalyticsService.shared.recordModelDownloadFinished(
-            id: operationID,
-            descriptor: state.descriptor,
-            source: state.source,
-            outcome: outcome,
-            duration: Date().timeIntervalSince(state.startedAt)
-        )
     }
 
     private func prepareProviderWithRecovery(

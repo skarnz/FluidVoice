@@ -42,7 +42,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
     private var didRequestMainWindowReopen = false
     private var shouldSuppressNextReopenActivation = false
     private var wasLaunchedAsLoginItem = false
-    private var analyticsActivationSuppressionDeadline: Date?
 
     var shouldPresentStartupMicrophoneNotice: Bool {
         !self.wasLaunchedAsLoginItem || SettingsStore.shared.showMainWindowAtLoginLaunch
@@ -96,9 +95,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         let loginItemLaunch = Self.detectLoginItemLaunch()
         let sessionRestoreLaunch = !loginItemLaunch && LoginSessionLaunch.currentProcessStartedWithLoginSession()
         self.wasLaunchedAsLoginItem = loginItemLaunch || sessionRestoreLaunch
-        if self.wasLaunchedAsLoginItem {
-            self.analyticsActivationSuppressionDeadline = Date().addingTimeInterval(3)
-        }
         DebugLogger.shared.info(
             "Application launched [loginItemLaunch=\(loginItemLaunch), sessionRestoreLaunch=\(sessionRestoreLaunch)]",
             source: "AppDelegate"
@@ -125,12 +121,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
             }
         }
 
-        // Record first-open synchronously before async analytics bootstrap so
-        // onboarding initialization is deterministic on brand-new installs.
-        let isTrueFirstOpen = AnalyticsIdentityStore.shared.ensureFirstOpenRecorded()
+        // Record first-open locally so onboarding initialization is deterministic on brand-new installs.
+        let isTrueFirstOpen = SettingsStore.shared.ensureFirstOpenRecorded()
         SettingsStore.shared.bootstrapOnboardingState(isTrueFirstOpen: isTrueFirstOpen)
-
-        AnalyticsService.shared.bootstrap()
 
         // Check for updates automatically if enabled (initial check on launch)
         self.checkForUpdatesAutomatically()
@@ -285,12 +278,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
     func applicationDidBecomeActive(_ notification: Notification) {
         DispatchQueue.global(qos: .utility).async {
             try? KeychainService.shared.refreshCachedKeys()
-        }
-        if let deadline = self.analyticsActivationSuppressionDeadline, Date().timeIntervalSinceReferenceDate <= deadline.timeIntervalSinceReferenceDate {
-            self.analyticsActivationSuppressionDeadline = nil
-        } else {
-            self.analyticsActivationSuppressionDeadline = nil
-            AnalyticsService.shared.recordAppActivity()
         }
     }
 
