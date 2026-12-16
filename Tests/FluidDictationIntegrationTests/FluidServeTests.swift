@@ -1,3 +1,4 @@
+import AVFoundation
 @testable import FluidVoice_Debug
 import Foundation
 import XCTest
