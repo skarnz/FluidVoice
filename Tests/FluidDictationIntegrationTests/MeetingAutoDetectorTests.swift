@@ -2043,7 +2043,7 @@ final class MeetingAutoDetectorTests: XCTestCase {
         let sections = MeetingAppRegistry.pickerSections(apps, bundleIdentifier: \.bundle, name: \.name, isBackgroundItem: \.background)
         XCTAssertEqual(
             sections.usual.map(\.name),
-            ["Google Chrome", "Safari", "zoom.us", "Microsoft Teams", "Google Meet", "FaceTime", "Slack"]
+            ["Google Chrome", "Safari", "zoom.us", "Microsoft Teams", "FaceTime", "Slack", "Google Meet"]
         )
         XCTAssertEqual(sections.others.map(\.name), ["Finder", "Music", "AirPlayUIAgent", "Control Center"])
         XCTAssertEqual(sections.usual.count + sections.others.count, apps.count, "nothing is dropped from the list")
@@ -2083,10 +2083,17 @@ final class MeetingAutoDetectorTests: XCTestCase {
     func testRegistryTierLookup() {
         XCTAssertEqual(MeetingAppRegistry.tier(forBundleIdentifier: "us.zoom.xos"), .nativeTier1)
         XCTAssertEqual(MeetingAppRegistry.tier(forBundleIdentifier: "com.google.Chrome"), .browserTier2)
+        XCTAssertEqual(MeetingAppRegistry.tier(forBundleIdentifier: "company.thebrowser.Browser"), .browserTier2)
+        XCTAssertEqual(MeetingAppRegistry.tier(forBundleIdentifier: "company.thebrowser.dia"), .browserTier2)
         XCTAssertEqual(MeetingAppRegistry.tier(forBundleIdentifier: "net.imput.helium"), .browserTier2)
         XCTAssertEqual(MeetingAppRegistry.tier(forBundleIdentifier: "com.google.Chrome.app.abcdef"), .browserTier2)
-        XCTAssertNil(MeetingAppRegistry.tier(forBundleIdentifier: "com.tinyspeck.slackmacgap"))
-        XCTAssertNil(MeetingAppRegistry.tier(forBundleIdentifier: "com.apple.FaceTime"))
+        XCTAssertEqual(MeetingAppRegistry.tier(forBundleIdentifier: "com.tinyspeck.slackmacgap"), .nativeTier1)
+        XCTAssertEqual(MeetingAppRegistry.tier(forBundleIdentifier: "com.hnc.Discord"), .nativeTier1)
+        XCTAssertEqual(MeetingAppRegistry.tier(forBundleIdentifier: "net.whatsapp.WhatsApp"), .nativeTier1)
+        XCTAssertEqual(MeetingAppRegistry.tier(forBundleIdentifier: "com.apple.FaceTime"), .nativeTier1)
+        XCTAssertEqual(MeetingAppRegistry.tier(forBundleIdentifier: "com.apple.Phone"), .nativeTier1)
+        XCTAssertEqual(MeetingAppRegistry.tier(forBundleIdentifier: "com.apple.mobilephone"), .nativeTier1)
+        XCTAssertNil(MeetingAppRegistry.tier(forBundleIdentifier: "ru.keepcoder.Telegram"))
     }
 
     func testGoogleMeetRoomURLsAcceptBothPathFormats() {
@@ -2621,5 +2628,195 @@ extension MeetingManualRecordingEndTests {
         XCTAssertEqual(h.nudges, 0)
         XCTAssertTrue(h.prompts.isEmpty)
         XCTAssertNil(h.detector.automaticTarget)
+    }
+}
+
+@MainActor
+final class MeetingAutoDetectExtendedCoverageTests: XCTestCase {
+    func testDiaBrowserIsRegisteredAndDetectsGoogleMeetAndSlackHuddles() {
+        XCTAssertEqual(MeetingAppRegistry.tier(forBundleIdentifier: "company.thebrowser.dia"), .browserTier2)
+        XCTAssertNotNil(MeetingAppRegistry.pickerRank(forBundleIdentifier: "company.thebrowser.dia"))
+
+        let h = DetectorHarness()
+        let diaPID: Int32 = 412
+        h.workspace.frontmostProcessID = diaPID
+        h.detector.handleBackfill([.init(kind: .launched, bundleIdentifier: "company.thebrowser.dia", processID: diaPID)])
+        h.detector.handleBrowserTabURL(
+            .init(host: "meet.google.com", path: "/abc-defg-hij", callState: .inCall),
+            pid: diaPID,
+            bundleIdentifier: "company.thebrowser.dia",
+            at: h.clock.now()
+        )
+        h.detector.handleMicEdge(.init(isActive: true), at: h.clock.now())
+        XCTAssertEqual(h.prompts.count, 1)
+        XCTAssertEqual(h.prompts.first?.bundleIdentifier, "company.thebrowser.dia")
+        XCTAssertEqual(h.prompts.first?.serviceName, "Google Meet")
+
+        // Slack huddle URLs in Dia also match and surface "Slack Huddle".
+        XCTAssertTrue(MeetingInCallURLMatcher.isInCallURL(host: "app.slack.com", path: "/huddle/T123/C456"))
+        XCTAssertTrue(MeetingInCallURLMatcher.isInCallURL(host: "acme.slack.com", path: "/huddle/C789"))
+        XCTAssertFalse(MeetingInCallURLMatcher.isInCallURL(host: "app.slack.com", path: "/client/T123/C456"))
+        XCTAssertEqual(MeetingAutoDetector.serviceName(forEvidenceKey: "url:app.slack.com/huddle/T123/C456"), "Slack Huddle")
+    }
+
+    func testSystemCallDaemonAudioAttributesToFaceTimeAndPhoneApp() async {
+        let faceTimeOwner = MeetingProcessOwner(
+            processID: 501,
+            bundleIdentifier: "com.apple.FaceTime",
+            bundlePath: "/System/Applications/FaceTime.app"
+        )
+        let phoneOwner = MeetingProcessOwner(
+            processID: 502,
+            bundleIdentifier: "com.apple.Phone",
+            bundlePath: "/System/Applications/Phone.app"
+        )
+        let avconferenced = AudioProcessDescriptor(
+            processID: 99,
+            bundleIdentifier: "com.apple.avconferenced",
+            executablePath: "/usr/libexec/avconferenced",
+            isInputRunning: true,
+            isOutputRunning: true
+        )
+
+        // Single owner: FaceTime gets attributed avconferenced input.
+        let ftOnly = MeetingAudioProcessResolver.activeOwnerInputByPID(
+            snapshot: AudioProcessActivitySnapshot(processes: [avconferenced], owners: [faceTimeOwner], queryState: .valid)
+        )
+        XCTAssertEqual(ftOnly, [501: true])
+
+        // Both running: frontmost Phone.app wins.
+        let bothPhoneFront = MeetingAudioProcessResolver.activeOwnerInputByPID(
+            snapshot: AudioProcessActivitySnapshot(
+                processes: [avconferenced],
+                owners: [faceTimeOwner, phoneOwner],
+                queryState: .valid,
+                frontmostProcessID: 502
+            )
+        )
+        XCTAssertEqual(bothPhoneFront, [502: true])
+
+        // Spoofed binary outside /usr or /System is rejected.
+        let spoofed = AudioProcessDescriptor(
+            processID: 100,
+            bundleIdentifier: "com.apple.avconferenced",
+            executablePath: "/tmp/avconferenced",
+            isInputRunning: true,
+            isOutputRunning: true
+        )
+        let spoofedResult = MeetingAudioProcessResolver.activeOwnerInputByPID(
+            snapshot: AudioProcessActivitySnapshot(processes: [spoofed], owners: [faceTimeOwner], queryState: .valid)
+        )
+        XCTAssertEqual(spoofedResult, [:])
+
+        // End-to-end detector confirmation for FaceTime via avconferenced + live window (even without activation).
+        let h = DetectorHarness()
+        h.detector.handleBackfill([.init(kind: .launched, bundleIdentifier: "com.apple.FaceTime", processID: 501)])
+        h.detector.handleWindowSnapshot([.init(processID: 501, windowID: 1200, title: "FaceTime", layer: 0)], at: h.clock.now())
+        h.audioProcessActivity.snapshotOverride = AudioProcessActivitySnapshot(
+            processes: [avconferenced],
+            owners: [faceTimeOwner],
+            queryState: .valid
+        )
+        await h.detector.pollAudioProcessActivity(at: h.clock.now())
+        XCTAssertEqual(h.prompts.count, 1)
+        XCTAssertEqual(h.prompts.first?.bundleIdentifier, "com.apple.FaceTime")
+    }
+
+    func testSlackDiscordWhatsAppRequireMicInputToAvoidIdleNotificationFalsePositives() async {
+        for (bundle, appPath) in [
+            ("com.tinyspeck.slackmacgap", "/Applications/Slack.app"),
+            ("com.hnc.Discord", "/Applications/Discord.app"),
+            ("net.whatsapp.WhatsApp", "/Applications/WhatsApp.app"),
+        ] {
+            let h = DetectorHarness()
+            let pid: Int32 = 700
+            h.detector.handleWorkspaceEvent(.init(kind: .activated, bundleIdentifier: bundle, processID: pid), at: h.clock.now())
+            h.detector.handleWindowSnapshot([.init(processID: pid, windowID: 777, title: nil, layer: 0)], at: h.clock.now())
+
+            let owner = MeetingProcessOwner(processID: pid, bundleIdentifier: bundle, bundlePath: appPath)
+            let outputOnly = AudioProcessDescriptor(
+                processID: 701,
+                bundleIdentifier: bundle,
+                executablePath: "\(appPath)/Contents/MacOS/Helper",
+                isInputRunning: false,
+                isOutputRunning: true
+            )
+            h.audioProcessActivity.snapshotOverride = AudioProcessActivitySnapshot(
+                processes: [outputOnly], owners: [owner], queryState: .valid
+            )
+            await h.detector.pollAudioProcessActivity(at: h.clock.now())
+            XCTAssertTrue(h.prompts.isEmpty, "output-only notification sound for \(bundle) must not prompt")
+
+            let activeCall = AudioProcessDescriptor(
+                processID: 701,
+                bundleIdentifier: bundle,
+                executablePath: "\(appPath)/Contents/MacOS/Helper",
+                isInputRunning: true,
+                isOutputRunning: true
+            )
+            h.audioProcessActivity.snapshotOverride = AudioProcessActivitySnapshot(
+                processes: [activeCall], owners: [owner], queryState: .valid
+            )
+            await h.detector.pollAudioProcessActivity(at: h.clock.now())
+            XCTAssertEqual(h.prompts.count, 1, "active mic input for \(bundle) must prompt")
+        }
+    }
+
+    func testAutoDetectedCaptureConfigurationHandlesDiaPWAFaceTimeAndMissingProcessFallback() {
+        let mic = MeetingMicrophoneIdentity(captureDeviceID: "mic-1", coreAudioUID: "mic-1", displayName: "Built-in Mic")
+        let dia = MeetingApplicationIdentity(bundleIdentifier: "company.thebrowser.dia", processID: 88, displayName: "Dia")
+        let chrome = MeetingApplicationIdentity(bundleIdentifier: "com.google.Chrome", processID: 99, displayName: "Google Chrome")
+
+        // Exact PID mismatch for Dia falls back to unambiguous bundle ID match.
+        let diaConfig = AppServices.resolveAutoDetectedCaptureConfiguration(
+            target: .init(bundleIdentifier: "company.thebrowser.dia", pid: 9999, windowID: nil),
+            applications: [dia, chrome],
+            microphone: mic
+        )
+        XCTAssertEqual(diaConfig.mode, .onlineCall)
+        XCTAssertEqual(diaConfig.application?.bundleIdentifier, "company.thebrowser.dia")
+
+        // Chrome PWA falls back to parent Chrome browser when shim PID isn't in SCK list.
+        let pwaConfig = AppServices.resolveAutoDetectedCaptureConfiguration(
+            target: .init(bundleIdentifier: "com.google.Chrome.app.kjgfgldnnfoeklkmfkjfagphfepbbdan", pid: 4444, windowID: nil),
+            applications: [chrome],
+            microphone: mic
+        )
+        XCTAssertEqual(pwaConfig.mode, .onlineCall)
+        XCTAssertEqual(pwaConfig.application?.bundleIdentifier, "com.google.Chrome")
+
+        // FaceTime and Phone.app capture via systemAudio (avconferenced audio lives outside app process).
+        let ftConfig = AppServices.resolveAutoDetectedCaptureConfiguration(
+            target: .init(bundleIdentifier: "com.apple.FaceTime", pid: 501, windowID: nil),
+            applications: [],
+            microphone: mic,
+            fallbackDisplayName: "FaceTime"
+        )
+        XCTAssertEqual(ftConfig.mode, .systemAudio)
+        XCTAssertNil(ftConfig.application)
+        XCTAssertEqual(ftConfig.platform?.identifier, "com.apple.FaceTime")
+
+        // Missing SCK app falls back to systemAudio instead of failing Record click.
+        let fallbackConfig = AppServices.resolveAutoDetectedCaptureConfiguration(
+            target: .init(bundleIdentifier: "com.hnc.Discord", pid: 777, windowID: nil),
+            applications: [chrome],
+            microphone: mic,
+            fallbackDisplayName: "Discord"
+        )
+        XCTAssertEqual(fallbackConfig.mode, .systemAudio)
+        XCTAssertEqual(fallbackConfig.platform?.displayName, "Discord")
+    }
+
+    func testPromptPermissionErrorMapsToActionableSettingsDestination() {
+        let screenErr = MeetingCaptureError.screenCapturePermissionDenied("Enable in Settings.")
+        XCTAssertEqual(MeetingDetectionPromptController.permissionDestination(for: screenErr), .screenRecording)
+        XCTAssertEqual(
+            MeetingDetectionPromptController.startErrorMessage(from: screenErr, appDisplayName: "Dia"),
+            "Screen Recording permission is required to record this meeting."
+        )
+        XCTAssertEqual(
+            MeetingDetectionPromptController.permissionDestination(for: MeetingCaptureError.microphonePermissionDenied),
+            .microphone
+        )
     }
 }
