@@ -40,6 +40,7 @@ final nonisolated class MeetingAudioChunkWriter: @unchecked Sendable {
         var format: MeetingAudioFormat
         var sourceFormatDescription: CMFormatDescription
         var formatContract: MeetingPCMFormatContract
+        var encoding: MeetingAudioEncoding
         var producerEpoch: UInt64
         var framesWritten: Int64
         var lastCheckpointFrames: Int64
@@ -62,6 +63,7 @@ final nonisolated class MeetingAudioChunkWriter: @unchecked Sendable {
     private let chunkDuration: TimeInterval
     private let eventHandler: EventHandler
     private let diagnosticSampleObserver: (@Sendable (CMSampleBuffer, UInt64) -> Void)?
+    private let storageEncoding: MeetingAudioEncoding
     private let encoder: JSONEncoder
     private let ledger: MeetingAudioChunkLedgerStore
 
@@ -110,6 +112,7 @@ final nonisolated class MeetingAudioChunkWriter: @unchecked Sendable {
         // queue bounded, but allow roughly 1.3 seconds of capture jitter at a 48 kHz/10 ms tap
         // cadence while the filesystem drains a burst.
         pendingSlotLimit: Int = 128,
+        storageEncoding: MeetingAudioEncoding = .linearPCMFloat32CAFV1,
         diagnosticSampleObserver: (@Sendable (CMSampleBuffer, UInt64) -> Void)? = nil
     ) throws {
         self.trackID = track.id
@@ -121,6 +124,7 @@ final nonisolated class MeetingAudioChunkWriter: @unchecked Sendable {
         self.manifestURL = self.trackDirectory.appendingPathComponent("track.json")
         self.chunkDuration = max(60, chunkDuration)
         self.eventHandler = eventHandler
+        self.storageEncoding = storageEncoding.isLosslessCaptureAnalysis ? storageEncoding : .alac16kMonoCAFV1
         self.diagnosticSampleObserver = diagnosticSampleObserver
         self.ledger = MeetingAudioChunkLedgerStore(sessionDirectory: sessionDirectory)
         self.queue = DispatchQueue(
@@ -574,13 +578,26 @@ final nonisolated class MeetingAudioChunkWriter: @unchecked Sendable {
         let sequence = self.nextChunkSequence
         self.nextChunkSequence += 1
         let stem = String(format: "%06d", sequence)
-        let format = MeetingAudioFormat(
-            codec: "lpcm-f32",
-            sampleRate: asbd.mSampleRate,
-            channelCount: channelCount,
-            bitRate: nil
-        )
-        let sink = MeetingAudioFilePCMChunkSink(sessionDirectory: self.sessionDirectory)
+        let encoding = self.storageEncoding
+        let format: MeetingAudioFormat
+        let sink: MeetingAudioChunkSink
+        if encoding == .alac16kMonoCAFV1 {
+            format = MeetingAudioFormat(
+                codec: "alac-16k-mono",
+                sampleRate: MeetingCompactALACChunkSink.targetSampleRate,
+                channelCount: MeetingCompactALACChunkSink.targetChannelCount,
+                bitRate: nil
+            )
+            sink = MeetingCompactALACChunkSink(sessionDirectory: self.sessionDirectory)
+        } else {
+            format = MeetingAudioFormat(
+                codec: "lpcm-f32",
+                sampleRate: asbd.mSampleRate,
+                channelCount: channelCount,
+                bitRate: nil
+            )
+            sink = MeetingAudioFilePCMChunkSink(sessionDirectory: self.sessionDirectory)
+        }
         let relativePath = "tracks/\(self.track.kind.rawValue)/\(stem).caf"
         // Temporary, metadata-only diagnostics for the remote capture crash. This runs on
         // the writer queue once per chunk, never on the capture callback or UI thread.
@@ -628,6 +645,7 @@ final nonisolated class MeetingAudioChunkWriter: @unchecked Sendable {
             format: format,
             sourceFormatDescription: formatDescription,
             formatContract: formatContract,
+            encoding: encoding,
             producerEpoch: producerEpoch,
             framesWritten: 0,
             lastCheckpointFrames: 0
@@ -764,7 +782,7 @@ final nonisolated class MeetingAudioChunkWriter: @unchecked Sendable {
         case let .success(finalization):
             let asset = MeetingAudioAsset(
                 role: .captureAnalysis,
-                encoding: .linearPCMFloat32CAFV1,
+                encoding: activeChunk.encoding,
                 presence: .ready,
                 relativeFilePath: finalization.relativeFilePath,
                 byteCount: finalization.byteCount,
@@ -806,7 +824,7 @@ final nonisolated class MeetingAudioChunkWriter: @unchecked Sendable {
             audioSchemaVersion: 2,
             captureAnalysisAsset: MeetingAudioAsset(
                 role: .captureAnalysis,
-                encoding: .linearPCMFloat32CAFV1,
+                encoding: activeChunk.encoding,
                 presence: .failed,
                 relativeFilePath: activeChunk.relativeFinalPath,
                 byteCount: 0
