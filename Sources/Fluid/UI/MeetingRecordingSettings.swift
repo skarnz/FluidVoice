@@ -154,7 +154,7 @@ struct MeetingRecordingSettings: View {
                     Button(action: self.onRefreshSources) {
                         Image(systemName: "arrow.clockwise")
                     }
-                    .fluidGlassAction(circular: true, quiet: true)
+                    .fluidAction(size: .icon, quiet: true)
                     .disabled(self.readiness.isCheckingSources)
                     .accessibilityLabel("Refresh audio sources")
                     .accessibilityValue(self.readiness.isCheckingSources ? "Refreshing" : "")
@@ -354,7 +354,7 @@ struct MeetingRecordingSettings: View {
                     Button("Open Screen Recording Settings") {
                         self.onOpenScreenRecordingSettings()
                     }
-                    .meetingGlassAction()
+                    .fluidAction()
                 }
             }
 
@@ -370,11 +370,11 @@ struct MeetingRecordingSettings: View {
                                 self.draft.browserDetectionEnabled = false
                                 self.dismissalAdvisor.shouldSuggest = false
                             }
-                            .meetingGlassAction()
+                            .fluidAction()
                             Button("Keep it on") {
                                 self.dismissalAdvisor.shouldSuggest = false
                             }
-                            .meetingGlassAction()
+                            .fluidAction()
                         }
                     }
                 }
@@ -448,7 +448,7 @@ struct MeetingRecordingSettings: View {
                         Button(self.isSyncingDrive ? "Syncing…" : "Sync now", systemImage: "arrow.triangle.2.circlepath") {
                             self.runManualDriveSync()
                         }
-                        .meetingGlassAction()
+                        .fluidAction()
                         .disabled(self.isSyncingDrive)
                         if let status = self.driveSyncStatusMessage {
                             Text(status)
@@ -520,7 +520,7 @@ struct MeetingRecordingSettings: View {
     private var repairActions: some View {
         if self.readiness.showMicrophoneSettingsAction {
             Button("Microphone Settings", systemImage: "mic.fill", action: self.onOpenMicrophoneSettings)
-                .meetingGlassAction()
+                .fluidAction()
         }
         if self.readiness.showScreenRecordingSettingsAction {
             Button(
@@ -528,7 +528,7 @@ struct MeetingRecordingSettings: View {
                 systemImage: "rectangle.inset.filled.and.person.filled",
                 action: self.onOpenScreenRecordingSettings
             )
-            .meetingGlassAction()
+            .fluidAction()
         }
     }
 }

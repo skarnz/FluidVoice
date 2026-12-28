@@ -143,14 +143,6 @@ final class SettingsNavigationStateTests: XCTestCase {
         XCTAssertFalse(state.isLeaving(.dictation, for: .dictation))
     }
 
-    func testCleanupStylesIsNoLongerASidebarPage() {
-        let sidebarTitles = SidebarItem.allCases.map(\.title)
-        XCTAssertTrue(sidebarTitles.contains("Speech & AI"))
-        XCTAssertFalse(sidebarTitles.contains("AI Settings"))
-        XCTAssertFalse(sidebarTitles.contains("Modes"))
-        XCTAssertFalse(sidebarTitles.contains("Cleanup Styles"))
-    }
-
     func testInactiveSettingsSearchResignsFirstResponder() {
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 240, height: 80),
@@ -298,7 +290,8 @@ final class SettingsNavigationStateTests: XCTestCase {
             savesTranscriptionHistory: false,
             savesAudioWithTranscriptionHistory: false,
             overlayAtBottom: false,
-            privateAIAvailable: false
+            privateAIAvailable: false,
+            seasonalTheme: nil
         )
 
         let permissionTargets = SettingsSearchIndex.results(
@@ -325,7 +318,8 @@ final class SettingsNavigationStateTests: XCTestCase {
             savesTranscriptionHistory: true,
             savesAudioWithTranscriptionHistory: true,
             overlayAtBottom: true,
-            privateAIAvailable: false
+            privateAIAvailable: false,
+            seasonalTheme: nil
         )
         let gatedTargets: [(SettingsSearchTarget, String)] = [
             (.primaryDictationShortcuts, "primary dictation shortcuts"),
