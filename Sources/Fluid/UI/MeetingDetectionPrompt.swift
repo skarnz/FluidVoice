@@ -622,7 +622,7 @@ private struct MeetingDetectionPromptContent: View {
 
     private var inviteRequest: InviteRequest? {
         guard self.settings.fluidMeetEnabled, self.settings.meetingCalendarEnabled,
-              let request = self.controller.request, request.cta == .record, request.calendarCall != nil else { return nil }
+              let request = self.controller.request, request.cta == .record else { return nil }
         return InviteRequest(episodeID: request.episodeID, excluded: self.settings.meetingCalendarDisabledIDs, revision: self.calendarRevision)
     }
 

@@ -14,7 +14,7 @@ nonisolated enum MeetingCalendarSpeakerNamer {
     /// Names only what the invitation and audio routing prove. A roster cannot say which of
     /// several voices is which person, so larger meetings are left for the user to assign.
     static func applyNames(to session: inout MeetingSession) {
-        guard session.mode == .onlineCall, let event = session.calendarLink?.event,
+        guard session.mode.capturesComputerAudio, let event = session.calendarLink?.event,
               let currentUser = event.currentUser
         else { return }
         let spoken = Set(session.transcriptSegments.filter { !$0.isEcho }.compactMap(\.speakerID))

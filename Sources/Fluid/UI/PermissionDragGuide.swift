@@ -15,20 +15,27 @@ final class PermissionDragGuideController {
 
     func present(
         instruction: String,
+        subtitle: String? = nil,
         settingsPaneURL: URL,
         isGranted: @escaping @Sendable () -> Bool,
         onGranted: @escaping @MainActor () -> Void = {}
     ) {
         let requestID = UUID()
         self.requestID = requestID
+        let resolvedSubtitle = subtitle ?? Self.defaultSubtitle(for: settingsPaneURL)
         NSWorkspace.shared.open(settingsPaneURL)
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
             guard let self, self.requestID == requestID else { return }
-            self.showPanel(instruction: instruction)
+            self.showPanel(instruction: instruction, subtitle: resolvedSubtitle)
             self.startMonitor(requestID: requestID, isGranted: isGranted, onGranted: onGranted)
             self.activateSystemSettingsSoon(requestID: requestID)
         }
+    }
+
+    private static func defaultSubtitle(for settingsPaneURL: URL) -> String? {
+        guard settingsPaneURL.absoluteString.contains("Privacy_ScreenCapture") else { return nil }
+        return "After toggling FluidVoice on, click Quit & Reopen so macOS applies access."
     }
 
     func dismiss() {
@@ -39,9 +46,9 @@ final class PermissionDragGuideController {
         self.panel = nil
     }
 
-    private func showPanel(instruction: String) {
+    private func showPanel(instruction: String, subtitle: String?) {
         let panelWidth: CGFloat = 560
-        let panelHeight: CGFloat = 150
+        let panelHeight: CGFloat = subtitle == nil ? 150 : 172
         let gap: CGFloat = 14
         let visibleFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
 
@@ -76,6 +83,7 @@ final class PermissionDragGuideController {
                 appURL: Self.draggableAppURL,
                 appName: Bundle.main.fluidAppDisplayName,
                 instruction: instruction,
+                subtitle: subtitle,
                 onReturnToApp: { [weak self] in self?.returnToApp() },
                 onClose: { [weak self] in self?.dismiss() }
             )
@@ -189,6 +197,7 @@ private struct PermissionDragGuideView: View {
     let appURL: URL
     let appName: String
     let instruction: String
+    let subtitle: String?
     let onReturnToApp: () -> Void
     let onClose: () -> Void
 
@@ -202,7 +211,7 @@ private struct PermissionDragGuideView: View {
 
     var body: some View {
         VStack(spacing: 12) {
-            HStack(spacing: 12) {
+            HStack(alignment: .center, spacing: 12) {
                 Image(systemName: "arrow.up")
                     .font(.fluidSystem(size: 30, weight: .bold))
                     .foregroundStyle(FluidOnboardingLandingColors.blue)
@@ -212,10 +221,20 @@ private struct PermissionDragGuideView: View {
                         value: self.isArrowRaised
                     )
 
-                Text(self.instruction)
-                    .font(.fluidSystem(size: 15, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.78))
-                    .lineLimit(1)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(self.instruction)
+                        .font(.fluidSystem(size: 15, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.78))
+                        .lineLimit(1)
+
+                    if let subtitle = self.subtitle {
+                        Text(subtitle)
+                            .font(.fluidSystem(size: 12.5, weight: .regular))
+                            .foregroundStyle(.white.opacity(0.62))
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
 
                 Spacer()
 

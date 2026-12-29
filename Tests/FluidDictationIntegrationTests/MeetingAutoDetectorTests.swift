@@ -15,8 +15,12 @@ private final class FakeClock: MeetingClockProviding {
 private final class FakeWorkspaceEvents: WorkspaceEventsProviding {
     var onEvent: ((WorkspaceEvent) -> Void)?
     var frontmostProcessID: Int32?
+    var runningApps: [WorkspaceEvent] = []
     func start(isRegistryApp: @escaping (String) -> Bool, onBackfill: @escaping ([WorkspaceEvent]) -> Void) {}
     func stop() {}
+    func runningRegistryApps(isRegistryApp: @escaping (String) -> Bool) -> [WorkspaceEvent] {
+        self.runningApps.filter { isRegistryApp($0.bundleIdentifier) }
+    }
 }
 
 @MainActor
@@ -363,6 +367,7 @@ final class MeetingAutoDetectorTests: XCTestCase {
 
     func testIdlePollSkipsAudioSnapshotUntilANativeMeetingAppRuns() async {
         let h = DetectorHarness()
+        h.browserEnabled = false
         h.detector.start()
         defer { h.detector.stop() }
         h.detector.handleBackfill([.init(kind: .launched, bundleIdentifier: "com.google.Chrome", processID: 8)])
@@ -374,6 +379,10 @@ final class MeetingAutoDetectorTests: XCTestCase {
         h.detector.handleWorkspaceEvent(.init(kind: .terminated, bundleIdentifier: "us.zoom.xos", processID: 6), at: h.clock.now())
         await h.detector.pollTick()
         XCTAssertEqual(h.audioProcessActivity.snapshotCount, 1)
+        // Enabling Tier-2 browser detection also polls per-process audio while a browser is running.
+        h.browserEnabled = true
+        await h.detector.pollTick()
+        XCTAssertEqual(h.audioProcessActivity.snapshotCount, 2)
     }
 
     func testOldWindowLossStopsBrowserTabReads() async {
@@ -2684,18 +2693,32 @@ final class MeetingAutoDetectExtendedCoverageTests: XCTestCase {
         )
         XCTAssertEqual(ftOnly, [501: true])
 
-        // Both running: frontmost Phone.app wins.
-        let bothPhoneFront = MeetingAudioProcessResolver.activeOwnerInputByPID(
-            snapshot: AudioProcessActivitySnapshot(
-                processes: [avconferenced],
-                owners: [faceTimeOwner, phoneOwner],
-                queryState: .valid,
-                frontmostProcessID: 502
-            )
+        // Both FaceTime and Phone running: daemon ownership stays ambiguous (never guesses FaceTime
+        // or emits a false audio release), while unrelated verified apps like Zoom are still reported.
+        let zoomOwner = MeetingProcessOwner(
+            processID: 600,
+            bundleIdentifier: "us.zoom.xos",
+            bundlePath: "/Applications/zoom.us.app"
         )
-        XCTAssertEqual(bothPhoneFront, [502: true])
+        let zoomAudio = AudioProcessDescriptor(
+            processID: 601,
+            bundleIdentifier: "us.zoom.xos",
+            executablePath: "/Applications/zoom.us.app/Contents/MacOS/zoom.us",
+            isInputRunning: true,
+            isOutputRunning: true
+        )
+        let ambiguousSnapshot = AudioProcessActivitySnapshot(
+            processes: [avconferenced, zoomAudio],
+            owners: [faceTimeOwner, phoneOwner, zoomOwner],
+            queryState: .valid
+        )
+        XCTAssertEqual(MeetingAudioProcessResolver.activeOwnerInputByPID(snapshot: ambiguousSnapshot), [600: true])
+        XCTAssertEqual(
+            MeetingAudioProcessResolver.ambiguousSystemCallDaemonOwnerPIDs(snapshot: ambiguousSnapshot),
+            Set([501, 502])
+        )
 
-        // Spoofed binary outside /usr or /System is rejected.
+        // Spoofed binary outside /usr/libexec or /System is rejected.
         let spoofed = AudioProcessDescriptor(
             processID: 100,
             bundleIdentifier: "com.apple.avconferenced",
@@ -2762,13 +2785,13 @@ final class MeetingAutoDetectExtendedCoverageTests: XCTestCase {
         }
     }
 
-    func testAutoDetectedCaptureConfigurationHandlesDiaPWAFaceTimeAndMissingProcessFallback() {
+    func testAutoDetectedCaptureConfigurationHandlesDiaPWAFaceTimeAndFailsClosedOnMissingOrAmbiguousProcess() throws {
         let mic = MeetingMicrophoneIdentity(captureDeviceID: "mic-1", coreAudioUID: "mic-1", displayName: "Built-in Mic")
         let dia = MeetingApplicationIdentity(bundleIdentifier: "company.thebrowser.dia", processID: 88, displayName: "Dia")
         let chrome = MeetingApplicationIdentity(bundleIdentifier: "com.google.Chrome", processID: 99, displayName: "Google Chrome")
 
         // Exact PID mismatch for Dia falls back to unambiguous bundle ID match.
-        let diaConfig = AppServices.resolveAutoDetectedCaptureConfiguration(
+        let diaConfig = try AppServices.resolveAutoDetectedCaptureConfiguration(
             target: .init(bundleIdentifier: "company.thebrowser.dia", pid: 9999, windowID: nil),
             applications: [dia, chrome],
             microphone: mic
@@ -2777,7 +2800,7 @@ final class MeetingAutoDetectExtendedCoverageTests: XCTestCase {
         XCTAssertEqual(diaConfig.application?.bundleIdentifier, "company.thebrowser.dia")
 
         // Chrome PWA falls back to parent Chrome browser when shim PID isn't in SCK list.
-        let pwaConfig = AppServices.resolveAutoDetectedCaptureConfiguration(
+        let pwaConfig = try AppServices.resolveAutoDetectedCaptureConfiguration(
             target: .init(bundleIdentifier: "com.google.Chrome.app.kjgfgldnnfoeklkmfkjfagphfepbbdan", pid: 4444, windowID: nil),
             applications: [chrome],
             microphone: mic
@@ -2786,7 +2809,7 @@ final class MeetingAutoDetectExtendedCoverageTests: XCTestCase {
         XCTAssertEqual(pwaConfig.application?.bundleIdentifier, "com.google.Chrome")
 
         // FaceTime and Phone.app capture via systemAudio (avconferenced audio lives outside app process).
-        let ftConfig = AppServices.resolveAutoDetectedCaptureConfiguration(
+        let ftConfig = try AppServices.resolveAutoDetectedCaptureConfiguration(
             target: .init(bundleIdentifier: "com.apple.FaceTime", pid: 501, windowID: nil),
             applications: [],
             microphone: mic,
@@ -2796,15 +2819,29 @@ final class MeetingAutoDetectExtendedCoverageTests: XCTestCase {
         XCTAssertNil(ftConfig.application)
         XCTAssertEqual(ftConfig.platform?.identifier, "com.apple.FaceTime")
 
-        // Missing SCK app falls back to systemAudio instead of failing Record click.
-        let fallbackConfig = AppServices.resolveAutoDetectedCaptureConfiguration(
+        // Ambiguous multiple running copies of the same bundle ID must fail closed rather than guessing a PID.
+        let secondChrome = MeetingApplicationIdentity(bundleIdentifier: "com.google.Chrome", processID: 100, displayName: "Google Chrome")
+        XCTAssertThrowsError(try AppServices.resolveAutoDetectedCaptureConfiguration(
+            target: .init(bundleIdentifier: "com.google.Chrome", pid: 5555, windowID: nil),
+            applications: [chrome, secondChrome],
+            microphone: mic
+        )) { error in
+            guard case MeetingCaptureError.applicationUnavailable = error else {
+                return XCTFail("Expected applicationUnavailable for ambiguous bundle match, got \(error)")
+            }
+        }
+
+        // Missing SCK app fails closed with applicationUnavailable instead of silently capturing system audio.
+        XCTAssertThrowsError(try AppServices.resolveAutoDetectedCaptureConfiguration(
             target: .init(bundleIdentifier: "com.hnc.Discord", pid: 777, windowID: nil),
             applications: [chrome],
             microphone: mic,
             fallbackDisplayName: "Discord"
-        )
-        XCTAssertEqual(fallbackConfig.mode, .systemAudio)
-        XCTAssertEqual(fallbackConfig.platform?.displayName, "Discord")
+        )) { error in
+            guard case MeetingCaptureError.applicationUnavailable = error else {
+                return XCTFail("Expected applicationUnavailable when target app is absent, got \(error)")
+            }
+        }
     }
 
     func testPromptPermissionErrorMapsToActionableSettingsDestination() {
@@ -2818,5 +2855,188 @@ final class MeetingAutoDetectExtendedCoverageTests: XCTestCase {
             MeetingDetectionPromptController.permissionDestination(for: MeetingCaptureError.microphonePermissionDenied),
             .microphone
         )
+        XCTAssertNil(
+            MeetingDetectionPromptController.permissionDestination(for: MeetingCaptureError.captureStartFailed("transient error"))
+        )
+    }
+
+    func testWakeOrUnlockRearmsRunningAppsAndSeedsFrontmost() {
+        let h = DetectorHarness()
+        let zoomPID: Int32 = 910
+        h.detector.handleWorkspaceEvent(.init(kind: .activated, bundleIdentifier: "us.zoom.xos", processID: zoomPID), at: h.clock.now())
+        h.detector.disarmAndClearTransientState()
+
+        // After sleep/lock, Zoom is disarmed so a window + mic edge cannot confirm until re-armed.
+        h.detector.handleWindowSnapshot([.init(processID: zoomPID, windowID: 911, title: "Zoom Meeting", layer: 0)], at: h.clock.now())
+        h.detector.handleMicEdge(.init(isActive: true), at: h.clock.now())
+        XCTAssertTrue(h.prompts.isEmpty, "disarmed app must not prompt before wake/unlock re-backfill")
+
+        // On wake/unlock, running registry apps are re-backfilled and frontmost app gets lastFrontmostAt seeded.
+        h.workspace.runningApps = [
+            .init(kind: .launched, bundleIdentifier: "us.zoom.xos", processID: zoomPID),
+            .init(kind: .launched, bundleIdentifier: "com.google.Chrome", processID: 912),
+        ]
+        h.workspace.frontmostProcessID = zoomPID
+        h.advance(1)
+        h.detector.rearmAfterWakeOrUnlock(at: h.clock.now())
+        h.detector.handleWindowSnapshot([.init(processID: zoomPID, windowID: 911, title: "Zoom Meeting", layer: 0)], at: h.clock.now())
+        h.detector.handleMicEdge(.init(isActive: true), at: h.clock.now())
+        XCTAssertEqual(h.prompts.count, 1, "re-armed frontmost app should confirm on wake/unlock without needing reactivation")
+        XCTAssertEqual(h.prompts.first?.bundleIdentifier, "us.zoom.xos")
+    }
+
+    func testAmbiguousFaceTimeAndPhoneDaemonPreservesZoomDetectionEndToEnd() async {
+        let h = DetectorHarness()
+        let faceTimePID: Int32 = 501
+        let phonePID: Int32 = 502
+        let zoomPID: Int32 = 600
+        h.detector.handleBackfill([
+            .init(kind: .launched, bundleIdentifier: "com.apple.FaceTime", processID: faceTimePID),
+            .init(kind: .launched, bundleIdentifier: "com.apple.Phone", processID: phonePID),
+        ])
+        h.detector.handleWorkspaceEvent(.init(kind: .activated, bundleIdentifier: "us.zoom.xos", processID: zoomPID), at: h.clock.now())
+        h.detector.handleWindowSnapshot([
+            .init(processID: faceTimePID, windowID: 510, title: "FaceTime", layer: 0),
+            .init(processID: phonePID, windowID: 511, title: "Phone", layer: 0),
+            .init(processID: zoomPID, windowID: 610, title: "Zoom Meeting", layer: 0),
+        ], at: h.clock.now())
+
+        let faceTimeOwner = MeetingProcessOwner(processID: faceTimePID, bundleIdentifier: "com.apple.FaceTime", bundlePath: "/System/Applications/FaceTime.app")
+        let phoneOwner = MeetingProcessOwner(processID: phonePID, bundleIdentifier: "com.apple.Phone", bundlePath: "/System/Applications/Phone.app")
+        let zoomOwner = MeetingProcessOwner(processID: zoomPID, bundleIdentifier: "us.zoom.xos", bundlePath: "/Applications/zoom.us.app")
+        let avconferenced = AudioProcessDescriptor(
+            processID: 99,
+            bundleIdentifier: "com.apple.avconferenced",
+            executablePath: "/usr/libexec/avconferenced",
+            isInputRunning: true,
+            isOutputRunning: true
+        )
+        let zoomAudio = AudioProcessDescriptor(
+            processID: 601,
+            bundleIdentifier: "us.zoom.xos",
+            executablePath: "/Applications/zoom.us.app/Contents/MacOS/zoom.us",
+            isInputRunning: true,
+            isOutputRunning: true
+        )
+        h.audioProcessActivity.snapshotOverride = AudioProcessActivitySnapshot(
+            processes: [avconferenced, zoomAudio],
+            owners: [faceTimeOwner, phoneOwner, zoomOwner],
+            queryState: .valid
+        )
+
+        await h.detector.pollAudioProcessActivity(at: h.clock.now())
+        XCTAssertEqual(h.prompts.count, 1)
+        XCTAssertEqual(h.prompts.first?.bundleIdentifier, "us.zoom.xos")
+    }
+
+    func testSpoofedDaemonUnderUsrLocalIsIgnoredForFaceTime() async {
+        let h = DetectorHarness()
+        let faceTimePID: Int32 = 810
+        h.detector.handleWorkspaceEvent(
+            .init(kind: .launched, bundleIdentifier: "com.apple.FaceTime", processID: faceTimePID),
+            at: h.clock.now()
+        )
+        h.detector.handleWindowSnapshot([.init(processID: faceTimePID, windowID: 812, title: "FaceTime", layer: 0)], at: h.clock.now())
+        let faceTimeOwner = MeetingProcessOwner(
+            processID: faceTimePID,
+            bundleIdentifier: "com.apple.FaceTime",
+            bundlePath: "/System/Applications/FaceTime.app"
+        )
+        let spoofedDaemon = AudioProcessDescriptor(
+            processID: 811,
+            bundleIdentifier: "com.apple.avconferenced",
+            executablePath: "/usr/local/bin/avconferenced",
+            isInputRunning: true,
+            isOutputRunning: true
+        )
+        let snapshot = AudioProcessActivitySnapshot(
+            processes: [spoofedDaemon],
+            owners: [faceTimeOwner],
+            queryState: .valid
+        )
+        XCTAssertEqual(
+            MeetingAudioProcessResolver.activeOwnerInputByPID(snapshot: snapshot),
+            [:],
+            "user-writable /usr/local/bin/avconferenced must be rejected directly by resolver"
+        )
+        h.audioProcessActivity.snapshotOverride = snapshot
+        await h.detector.pollAudioProcessActivity(at: h.clock.now())
+        XCTAssertTrue(h.prompts.isEmpty, "user-writable /usr/local/bin/avconferenced must not trigger FaceTime detection")
+    }
+
+    func testProcessOwnedAudioAppsIgnoreDeviceWideMicEdges() {
+        for bundle in [
+            "com.apple.FaceTime",
+            "com.apple.Phone",
+            "com.apple.mobilephone",
+            "com.tinyspeck.slackmacgap",
+            "com.hnc.Discord",
+            "net.whatsapp.WhatsApp",
+        ] {
+            XCTAssertTrue(MeetingAppRegistry.requiresProcessOwnedAudio(bundleIdentifier: bundle), "\(bundle) must require process-owned audio")
+            let h = DetectorHarness()
+            let pid: Int32 = 820
+            h.workspace.frontmostProcessID = pid
+            h.detector.handleWorkspaceEvent(.init(kind: .activated, bundleIdentifier: bundle, processID: pid), at: h.clock.now())
+            h.detector.handleWindowSnapshot([.init(processID: pid, windowID: 821, title: bundle, layer: 0)], at: h.clock.now())
+            h.detector.handleMicEdge(.init(isActive: true), at: h.clock.now())
+            XCTAssertTrue(h.prompts.isEmpty, "\(bundle) must not confirm on device-wide mic edges without verified process/daemon audio")
+        }
+        XCTAssertFalse(MeetingAppRegistry.requiresProcessOwnedAudio(bundleIdentifier: "us.zoom.xos"))
+        XCTAssertFalse(MeetingAppRegistry.requiresProcessOwnedAudio(bundleIdentifier: "com.microsoft.teams2"))
+    }
+
+    func testZoomHostLinksTeamsV2URLsAndBraveSafariPWAs() {
+        // Zoom host /s/ links
+        XCTAssertTrue(MeetingInCallURLMatcher.isInCallURL(host: "zoom.us", path: "/s/9876543210"))
+        XCTAssertTrue(MeetingInCallURLMatcher.isInCallURL(host: "us06web.zoom.us", path: "/s/1234567890"))
+        XCTAssertFalse(MeetingInCallURLMatcher.isInCallURL(host: "zoom.us", path: "/signup"))
+
+        // Teams v2 /meet/ and /v2/ links
+        XCTAssertTrue(MeetingInCallURLMatcher.isInCallURL(host: "teams.microsoft.com", path: "/meet/212345678901"))
+        XCTAssertTrue(MeetingInCallURLMatcher.isInCallURL(host: "teams.live.com", path: "/meet/9384756210"))
+        XCTAssertTrue(MeetingInCallURLMatcher.isInCallURL(host: "teams.microsoft.com", path: "/v2/"))
+        XCTAssertTrue(MeetingInCallURLMatcher.isInCallURL(host: "teams.live.com", path: "/v2/meeting/abc"))
+        XCTAssertFalse(MeetingInCallURLMatcher.isInCallURL(host: "teams.microsoft.com", path: "/downloads"))
+
+        // Brave & Safari WebApp PWA prefixes
+        XCTAssertEqual(MeetingAppRegistry.tier(forBundleIdentifier: "com.brave.Browser.app.kjgfgldnnfoeklkmfkjfagphfepbbdan"), .browserTier2)
+        XCTAssertEqual(MeetingAppRegistry.parentBrowser(ofWebApp: "com.brave.Browser.app.kjgfgldnnfoeklkmfkjfagphfepbbdan"), "com.brave.Browser")
+        XCTAssertEqual(MeetingAppRegistry.tier(forBundleIdentifier: "com.apple.Safari.WebApp.12345678-ABCD"), .browserTier2)
+        XCTAssertEqual(MeetingAppRegistry.parentBrowser(ofWebApp: "com.apple.Safari.WebApp.12345678-ABCD"), "com.apple.Safari")
+    }
+
+    func testIdleBrowserConfirmsViaProcessAudioWithoutGlobalMicEdge() async {
+        let h = DetectorHarness()
+        let diaPID: Int32 = 830
+        h.detector.start()
+        defer { h.detector.stop() }
+        h.workspace.frontmostProcessID = diaPID
+        h.detector.handleBackfill([.init(kind: .launched, bundleIdentifier: "company.thebrowser.dia", processID: diaPID)])
+        h.browserReader.result = .init(host: "meet.google.com", path: "/abc-defg-hij", callState: .inCall)
+
+        let diaOwner = MeetingProcessOwner(
+            processID: diaPID,
+            bundleIdentifier: "company.thebrowser.dia",
+            bundlePath: "/Applications/Dia.app"
+        )
+        let diaHelper = AudioProcessDescriptor(
+            processID: 831,
+            bundleIdentifier: "company.thebrowser.dia.helper",
+            executablePath: "/Applications/Dia.app/Contents/Frameworks/Dia Framework.framework/Helpers/Dia Helper.app/Contents/MacOS/Dia Helper",
+            isInputRunning: true,
+            isOutputRunning: true
+        )
+        h.audioProcessActivity.snapshotOverride = AudioProcessActivitySnapshot(
+            processes: [diaHelper],
+            owners: [diaOwner],
+            queryState: .valid
+        )
+
+        // No handleMicEdge(isActive: true) was delivered; per-process browser audio must still confirm.
+        await h.detector.pollTick()
+        XCTAssertEqual(h.prompts.count, 1)
+        XCTAssertEqual(h.prompts.first?.bundleIdentifier, "company.thebrowser.dia")
+        XCTAssertEqual(h.prompts.first?.serviceName, "Google Meet")
     }
 }

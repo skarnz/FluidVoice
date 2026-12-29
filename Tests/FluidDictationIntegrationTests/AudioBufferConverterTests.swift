@@ -105,6 +105,102 @@ final class AudioBufferConverterTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.path))
     }
 
+    func testStreamingAntiAliasedResamplerPreservesDCGainAndPassthrough() {
+        var passthrough = StreamingAntiAliasedResampler()
+        let direct: [Float] = [0.25, -0.5, 0.75, -1.0, 0.125]
+        XCTAssertEqual(passthrough.process(direct, sourceSampleRate: 16_000), direct)
+
+        var resampler = StreamingAntiAliasedResampler()
+        let input = [Float](repeating: 0.75, count: 48_000)
+        let output = resampler.process(input, sourceSampleRate: 48_000)
+
+        XCTAssertEqual(output.count, 16_000)
+        self.assertAllSamples(output, equalTo: 0.75, accuracy: 0.00_01)
+    }
+
+    func testStreamingAntiAliasedResamplerPreservesPassbandAndRejectsAliasingTones() {
+        let sourceRate = 48_000.0
+        let sampleCount = 48_000
+
+        let passbandInput = self.makeSineWave(frequencyHz: 1_000, sampleRate: sourceRate, count: sampleCount)
+        var passbandResampler = StreamingAntiAliasedResampler()
+        let passbandOutput = passbandResampler.process(passbandInput, sourceSampleRate: sourceRate)
+        let passbandGain = self.steadyStateRMS(passbandOutput) / self.steadyStateRMS(passbandInput)
+        XCTAssertEqual(passbandGain, 1.0, accuracy: 0.02, "1 kHz passband tone should be preserved at unity gain")
+
+        for stopbandFrequency in [12_000.0, 15_000.0] {
+            let stopbandInput = self.makeSineWave(
+                frequencyHz: stopbandFrequency,
+                sampleRate: sourceRate,
+                count: sampleCount
+            )
+            var stopbandResampler = StreamingAntiAliasedResampler()
+            let stopbandOutput = stopbandResampler.process(stopbandInput, sourceSampleRate: sourceRate)
+            let gain = self.steadyStateRMS(stopbandOutput) / self.steadyStateRMS(stopbandInput)
+            let attenuationDB = 20.0 * log10(max(Double(gain), 1e-12))
+            XCTAssertLessThan(
+                attenuationDB,
+                -40.0,
+                "Out-of-band \(Int(stopbandFrequency)) Hz tone must be attenuated >40 dB (got \(attenuationDB) dB)"
+            )
+        }
+    }
+
+    func testStreamingAntiAliasedResamplerMultiChunkMatchesSingleShot() {
+        for sourceRate in [48_000.0, 44_100.0] {
+            let sampleCount = Int(sourceRate)
+            let input: [Float] = (0..<sampleCount).map { index in
+                let t = Double(index) / sourceRate
+                return Float(0.6 * sin(2.0 * .pi * 1_000.0 * t) + 0.4 * sin(2.0 * .pi * 12_000.0 * t))
+            }
+
+            var singleShot = StreamingAntiAliasedResampler()
+            let expected = singleShot.process(input, sourceSampleRate: sourceRate)
+
+            var streaming = StreamingAntiAliasedResampler()
+            var actual: [Float] = []
+            let chunkSizes = [83, 517, 480, 1_024, 173, 960]
+            var cursor = 0
+            var chunkIndex = 0
+            while cursor < input.count {
+                let size = chunkSizes[chunkIndex % chunkSizes.count]
+                let end = min(input.count, cursor + size)
+                actual.append(contentsOf: streaming.process(Array(input[cursor..<end]), sourceSampleRate: sourceRate))
+                cursor = end
+                chunkIndex += 1
+            }
+
+            XCTAssertEqual(actual.count, expected.count, "Chunked sample count diverged at \(sourceRate) Hz")
+            for (index, pair) in zip(actual, expected).enumerated() {
+                XCTAssertEqual(
+                    pair.0,
+                    pair.1,
+                    accuracy: 0.00_001,
+                    "Chunked sample \(index) diverged at \(sourceRate) Hz"
+                )
+            }
+
+            // Reset clears history/phase so a new stream reproduces the exact same output.
+            streaming.reset()
+            let afterReset = streaming.process(input, sourceSampleRate: sourceRate)
+            XCTAssertEqual(afterReset, expected)
+        }
+    }
+
+    private func makeSineWave(frequencyHz: Double, sampleRate: Double, count: Int) -> [Float] {
+        (0..<count).map { index in
+            Float(sin(2.0 * .pi * frequencyHz * Double(index) / sampleRate))
+        }
+    }
+
+    private func steadyStateRMS(_ samples: [Float]) -> Float {
+        let trim = min(200, samples.count / 10)
+        let slice = samples[trim..<(samples.count - trim)]
+        guard slice.isEmpty == false else { return 0 }
+        let sumSquares = slice.reduce(0.0) { $0 + Double($1) * Double($1) }
+        return Float(sqrt(sumSquares / Double(slice.count)))
+    }
+
     private func makeFloatBuffer(
         sampleRate: Double,
         channels: AVAudioChannelCount,

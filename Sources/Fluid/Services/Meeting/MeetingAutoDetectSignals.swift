@@ -38,6 +38,8 @@ protocol WorkspaceEventsProviding: AnyObject {
     /// candidates at startup.
     func start(isRegistryApp: @escaping (String) -> Bool, onBackfill: @escaping ([WorkspaceEvent]) -> Void)
     func stop()
+    /// Returns currently running apps matching `isRegistryApp` for startup and post-wake/unlock backfill.
+    func runningRegistryApps(isRegistryApp: @escaping (String) -> Bool) -> [WorkspaceEvent]
     /// The app in front right now; nil when unknown (tests) or when no app is frontmost.
     var frontmostProcessID: Int32? { get }
 }
@@ -45,6 +47,10 @@ protocol WorkspaceEventsProviding: AnyObject {
 extension WorkspaceEventsProviding {
     var frontmostProcessID: Int32? {
         nil
+    }
+
+    func runningRegistryApps(isRegistryApp _: @escaping (String) -> Bool) -> [WorkspaceEvent] {
+        []
     }
 }
 
@@ -84,7 +90,6 @@ nonisolated struct AudioProcessActivitySnapshot: Equatable {
     var processes: [AudioProcessDescriptor]
     var owners: [MeetingProcessOwner]
     var queryState: QueryState
-    var frontmostProcessID: Int32? = nil
 }
 
 /// Maps HAL process objects to the registered application that owns them. Native meeting apps by
@@ -92,7 +97,7 @@ nonisolated struct AudioProcessActivitySnapshot: Equatable {
 /// HAL are advisory: helpers frequently report their own (or stale) IDs. Ownership is accepted
 /// only when the live executable is contained in the owning app bundle after symlink resolution,
 /// or when a trusted macOS system call daemon (`avconferenced` / `callservicesd`) is handling audio
-/// for a live FaceTime or Continuity Phone application.
+/// for a single unambiguous live FaceTime or Continuity Phone application.
 /// Ambiguous, missing, or malformed data is deliberately rejected.
 nonisolated enum MeetingAudioProcessResolver {
     private static let systemCallDaemonBundleIdentifiers: Set<String> = [
@@ -119,9 +124,8 @@ nonisolated enum MeetingAudioProcessResolver {
             guard let path = canonicalPath(process.executablePath), process.processID > 0 else { return nil }
             let candidates = snapshot.owners.filter { owner in
                 guard isOwner(owner.bundleIdentifier),
-                      let ownerPath = canonicalPath(owner.bundlePath), ownerPath.hasSuffix(".app")
-                else { return false }
-                guard path.hasPrefix(ownerPath + "/Contents/") else { return false }
+                      let ownerPath = canonicalPath(owner.bundlePath), ownerPath.hasSuffix(".app"),
+                      path.hasPrefix(ownerPath + "/Contents/") else { return false }
                 // The owner list is built from live NSRunningApplication instances; requiring a
                 // positive PID prevents stale/placeholder identities from matching.
                 return owner.processID > 0
@@ -131,21 +135,46 @@ nonisolated enum MeetingAudioProcessResolver {
                 matches[owner.processID] = (matches[owner.processID] ?? false) || process.isInputRunning
                 continue
             }
-            if Self.isTrustedSystemCallAudioDaemon(process, canonicalPath: path),
-               let daemonOwner = Self.resolveSystemCallDaemonOwner(
-                   owners: snapshot.owners,
-                   frontmostProcessID: snapshot.frontmostProcessID,
-                   owning: isOwner
-               )
-            {
-                matches[daemonOwner.processID] = (matches[daemonOwner.processID] ?? false) || process.isInputRunning
+            if Self.isTrustedSystemCallAudioDaemon(process, canonicalPath: path) {
+                let daemonOwners = snapshot.owners.filter { owner in
+                    owner.processID > 0
+                        && isOwner(owner.bundleIdentifier)
+                        && MeetingAppRegistry.usesSystemCallAudioDaemon(bundleIdentifier: owner.bundleIdentifier)
+                }
+                if daemonOwners.count == 1, let daemonOwner = daemonOwners.first {
+                    matches[daemonOwner.processID] = (matches[daemonOwner.processID] ?? false) || process.isInputRunning
+                }
             }
         }
         return matches
     }
 
+    /// PIDs of system-daemon call apps (FaceTime, Phone) whose ownership of an active call daemon
+    /// is ambiguous because multiple such apps are running simultaneously. Callers keep these
+    /// candidates unknown without discarding verified audio evidence for unrelated apps.
+    static func ambiguousSystemCallDaemonOwnerPIDs(
+        snapshot: AudioProcessActivitySnapshot,
+        owning isOwner: (String) -> Bool = MeetingAppRegistry.isNativeMeetingApp(bundleIdentifier:)
+    ) -> Set<Int32> {
+        guard snapshot.queryState == .valid else { return [] }
+        let daemonOwners = snapshot.owners.filter { owner in
+            owner.processID > 0
+                && isOwner(owner.bundleIdentifier)
+                && MeetingAppRegistry.usesSystemCallAudioDaemon(bundleIdentifier: owner.bundleIdentifier)
+        }
+        guard daemonOwners.count > 1 else { return [] }
+        let hasActiveDaemon = snapshot.processes.contains { process in
+            guard process.isInputRunning || process.isOutputRunning,
+                  process.processID > 0,
+                  let path = canonicalPath(process.executablePath)
+            else { return false }
+            return Self.isTrustedSystemCallAudioDaemon(process, canonicalPath: path)
+        }
+        return hasActiveDaemon ? Set(daemonOwners.map(\.processID)) : []
+    }
+
     private static func isTrustedSystemCallAudioDaemon(_ process: AudioProcessDescriptor, canonicalPath path: String) -> Bool {
-        let isSystemLocation = path.hasPrefix("/usr/") || path.hasPrefix("/System/")
+        let isSystemLocation = path.hasPrefix("/usr/libexec/") || path.hasPrefix("/System/")
         guard isSystemLocation else { return false }
         if let bundleID = process.bundleIdentifier?.lowercased(),
            Self.systemCallDaemonBundleIdentifiers.contains(bundleID)
@@ -154,28 +183,6 @@ nonisolated enum MeetingAudioProcessResolver {
         }
         let executableName = URL(fileURLWithPath: path).lastPathComponent.lowercased()
         return Self.systemCallDaemonExecutables.contains(executableName)
-    }
-
-    private static func resolveSystemCallDaemonOwner(
-        owners: [MeetingProcessOwner],
-        frontmostProcessID: Int32?,
-        owning isOwner: (String) -> Bool
-    ) -> MeetingProcessOwner? {
-        let daemonOwners = owners.filter { owner in
-            owner.processID > 0
-                && isOwner(owner.bundleIdentifier)
-                && MeetingAppRegistry.usesSystemCallAudioDaemon(bundleIdentifier: owner.bundleIdentifier)
-        }
-        guard !daemonOwners.isEmpty else { return nil }
-        if daemonOwners.count == 1 { return daemonOwners[0] }
-        if let frontmostProcessID,
-           let front = daemonOwners.first(where: { $0.processID == frontmostProcessID })
-        {
-            return front
-        }
-        // When both FaceTime and Phone.app are running simultaneously and neither is frontmost,
-        // prefer FaceTime (mirrors Hex's avconferenced tie-break).
-        return daemonOwners.first(where: { $0.bundleIdentifier == "com.apple.FaceTime" }) ?? daemonOwners.first
     }
 
     private static func canonicalPath(_ path: String?) -> String? {
@@ -266,7 +273,6 @@ final class WorkspaceEventsMonitor: WorkspaceEventsProviding {
     func start(isRegistryApp: @escaping (String) -> Bool, onBackfill: @escaping ([WorkspaceEvent]) -> Void) {
         self.stop()
         let center = NSWorkspace.shared.notificationCenter
-        let workspace = NSWorkspace.shared
 
         self.observers = [
             center.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { [weak self] note in
@@ -280,11 +286,18 @@ final class WorkspaceEventsMonitor: WorkspaceEventsProviding {
             },
         ]
 
-        let backfill: [WorkspaceEvent] = workspace.runningApplications.compactMap { app in
-            guard let bundleIdentifier = app.bundleIdentifier, isRegistryApp(bundleIdentifier) else { return nil }
+        let backfill = self.runningRegistryApps(isRegistryApp: isRegistryApp)
+        if !backfill.isEmpty { onBackfill(backfill) }
+    }
+
+    func runningRegistryApps(isRegistryApp: @escaping (String) -> Bool) -> [WorkspaceEvent] {
+        NSWorkspace.shared.runningApplications.compactMap { app in
+            guard !app.isTerminated,
+                  let bundleIdentifier = app.bundleIdentifier,
+                  isRegistryApp(bundleIdentifier)
+            else { return nil }
             return WorkspaceEvent(kind: .launched, bundleIdentifier: bundleIdentifier, processID: app.processIdentifier)
         }
-        if !backfill.isEmpty { onBackfill(backfill) }
     }
 
     func stop() {
@@ -733,7 +746,6 @@ final class CoreAudioProcessActivityProvider: AudioProcessActivityProviding {
     }
 
     func snapshot() async -> AudioProcessActivitySnapshot {
-        let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
         let readOwners = self.readOwners
         let owners = await withCheckedContinuation { continuation in
             Self.ownerQueue.async { continuation.resume(returning: readOwners()) }
@@ -742,9 +754,7 @@ final class CoreAudioProcessActivityProvider: AudioProcessActivityProviding {
             return AudioProcessActivitySnapshot(processes: [], owners: [], queryState: .unknown)
         }
         let readActivity = self.readActivity
-        var result = await AudioTopologyListenerExecution.perform { readActivity(owners) }
-        result.frontmostProcessID = frontmostPID
-        return result
+        return await AudioTopologyListenerExecution.perform { readActivity(owners) }
     }
 
     private nonisolated static func runningOwners() -> [MeetingProcessOwner] {
@@ -767,28 +777,28 @@ final class CoreAudioProcessActivityProvider: AudioProcessActivityProviding {
         guard let processIDs = processObjectIDs() else {
             return AudioProcessActivitySnapshot(processes: [], owners: owners, queryState: .unknown)
         }
-        var queryFailed = false
-        let processes = processIDs.compactMap { processObjectID -> AudioProcessDescriptor? in
+        var processes: [AudioProcessDescriptor] = []
+        processes.reserveCapacity(processIDs.count)
+        for processObjectID in processIDs {
+            // Skip individual exited or transiently unreadable process objects instead of
+            // poisoning the entire snapshot for every other running app.
             guard let input = Self.isRunning(processObjectID, selector: kAudioProcessPropertyIsRunningInput),
                   let output = Self.isRunning(processObjectID, selector: kAudioProcessPropertyIsRunningOutput)
-            else { queryFailed = true; return nil }
-            guard input || output else { return nil }
+            else { continue }
+            guard input || output else { continue }
             guard let pid = Self.processID(for: processObjectID), pid > 0,
                   let path = Self.executablePath(for: pid),
                   Self.processID(for: processObjectID) == pid
-            else { queryFailed = true; return nil }
-            return AudioProcessDescriptor(
+            else { continue }
+            processes.append(AudioProcessDescriptor(
                 processID: pid,
                 bundleIdentifier: Self.bundleIdentifier(for: processObjectID),
                 executablePath: path,
                 isInputRunning: input,
                 isOutputRunning: output
-            )
+            ))
         }
-        // Missing executable identity is not equivalent to silence. Keep the whole sample
-        // unknown so the detector preserves continuity without inventing an inactive edge.
-        let state: AudioProcessActivitySnapshot.QueryState = queryFailed ? .unknown : .valid
-        return AudioProcessActivitySnapshot(processes: processes, owners: owners, queryState: state)
+        return AudioProcessActivitySnapshot(processes: processes, owners: owners, queryState: .valid)
     }
 
     private nonisolated static func processID(for objectID: AudioObjectID) -> Int32? {
@@ -999,7 +1009,7 @@ final class CGWindowSnapshotProvider: WindowSnapshotProviding {
 
 /// Reads the frontmost tab/window URL via Accessibility. All AX calls run on a dedicated serial
 /// queue with a short messaging timeout so a frozen browser cannot stall detection; a 2-timeout
-/// circuit breaker disables further scanning of that bundle for the session.
+/// circuit breaker pauses scanning of that bundle for 60 seconds before retrying.
 @MainActor
 final class AXBrowserTabReader: BrowserTabReading {
     private static let messagingTimeoutSeconds: Float = 0.3
@@ -1011,15 +1021,20 @@ final class AXBrowserTabReader: BrowserTabReading {
     private static let maxVisitedElements = 450
     private nonisolated static let skippedRoles: Set<String> = ["AXToolbar", "AXMenuBar", "AXMenu", "AXPopUpButton", "AXButton", "AXTextField", "AXStaticText", "AXImage"]
     private static let circuitBreakerThreshold = 2
+    private static let circuitBreakerCooldownSeconds: TimeInterval = 60
 
     private let queue = DispatchQueue(label: "com.fluidvoice.meeting.autodetect.ax", qos: .utility)
     private var timeoutCounts: [String: Int] = [:]
-    private var trippedBundleIdentifiers: Set<String> = []
+    private var trippedBundleIdentifiers: [String: Date] = [:]
 
     func frontmostTabURL(bundleIdentifier: String, processID: Int32) async -> BrowserTabURL? {
-        guard !self.trippedBundleIdentifiers.contains(bundleIdentifier) else {
-            DebugLogger.shared.log("browser-url-read outcome=tripped bundle=\(bundleIdentifier)", source: "MeetingAutoDetector")
-            return nil
+        if let trippedAt = self.trippedBundleIdentifiers[bundleIdentifier] {
+            if Date().timeIntervalSince(trippedAt) < Self.circuitBreakerCooldownSeconds {
+                DebugLogger.shared.log("browser-url-read outcome=tripped bundle=\(bundleIdentifier)", source: "MeetingAutoDetector")
+                return nil
+            }
+            self.trippedBundleIdentifiers[bundleIdentifier] = nil
+            self.timeoutCounts[bundleIdentifier] = 0
         }
 
         let outcome = await withCheckedContinuation { (continuation: CheckedContinuation<ReadOutcome, Never>) in
@@ -1031,6 +1046,7 @@ final class AXBrowserTabReader: BrowserTabReading {
         switch outcome {
         case let .found(url):
             self.timeoutCounts[bundleIdentifier] = 0
+            self.trippedBundleIdentifiers[bundleIdentifier] = nil
             let inCall = MeetingInCallURLMatcher.isInCallURL(host: url.host, path: url.path)
             DebugLogger.shared.log("browser-url-read outcome=found host=\(inCall ? url.host : "other") in-call=\(inCall) bundle=\(bundleIdentifier)", source: "MeetingAutoDetector")
             return url
@@ -1041,7 +1057,7 @@ final class AXBrowserTabReader: BrowserTabReading {
             let count = (self.timeoutCounts[bundleIdentifier] ?? 0) + 1
             self.timeoutCounts[bundleIdentifier] = count
             if count >= Self.circuitBreakerThreshold {
-                self.trippedBundleIdentifiers.insert(bundleIdentifier)
+                self.trippedBundleIdentifiers[bundleIdentifier] = Date()
             }
             DebugLogger.shared.log("browser-url-read outcome=timed-out count=\(count) bundle=\(bundleIdentifier)", source: "MeetingAutoDetector")
             return nil
@@ -1063,15 +1079,6 @@ final class AXBrowserTabReader: BrowserTabReading {
         var windowStatus = AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &windowValue)
         if windowStatus != .success, windowStatus != .cannotComplete {
             windowStatus = AXUIElementCopyAttributeValue(appElement, kAXMainWindowAttribute as CFString, &windowValue)
-        }
-        if windowStatus != .success, windowStatus != .cannotComplete {
-            var windowsValue: CFTypeRef?
-            let listStatus = AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsValue)
-            if listStatus == .cannotComplete { return .timedOut }
-            if listStatus == .success, let windows = windowsValue as? [AXUIElement], let first = windows.first {
-                windowValue = first
-                windowStatus = .success
-            }
         }
         guard windowStatus != .cannotComplete else { return .timedOut }
         guard windowStatus == .success, let window = windowValue else { return .notFound("focused-window status=\(windowStatus.rawValue)") }
@@ -1143,6 +1150,17 @@ final class AXBrowserTabReader: BrowserTabReading {
 /// is a lazy getter — forcing it here would defeat the point of a standalone detector).
 @MainActor
 final class LiveDetectionActivityGate: DetectionActivityGate {
+    private static let fallbackRefreshInterval: TimeInterval = 2.0
+    private var cachedFallbackHasInputDevice: Bool?
+    private var lastFallbackRefreshAt: Date?
+    private var fallbackRefreshTask: Task<Void, Never>?
+
+    init() {
+        if !AppServices.shared.audioObserver.hasAvailableInputDevice {
+            self.scheduleFallbackInputRefreshIfNeeded()
+        }
+    }
+
     var isIdle: Bool {
         if AppServices.shared.isMeetingSessionCoordinatorMaterialized {
             guard !AppServices.shared.hasActiveMeetingSessionActivity else { return false }
@@ -1159,12 +1177,38 @@ final class LiveDetectionActivityGate: DetectionActivityGate {
         guard self.isIdle else { return .busy }
         guard CGPreflightScreenCaptureAccess() else { return .needsSetup(.screenRecording) }
         guard AVCaptureDeviceAuthorization.isMicrophoneAuthorized() else { return .needsSetup(.microphone) }
-        let hasInputDevice = AppServices.shared.audioObserver.hasAvailableInputDevice
-            || AudioDevice.getDefaultInputDevice() != nil
-            || !AudioDevice.listInputDevices().isEmpty
-        guard hasInputDevice else { return .needsSetup(.noInputDevice) }
+        let observerHasInput = AppServices.shared.audioObserver.hasAvailableInputDevice
+        if observerHasInput {
+            self.cachedFallbackHasInputDevice = true
+        } else {
+            self.scheduleFallbackInputRefreshIfNeeded()
+            // Keep readiness pending until the first off-main scan completes so a cold-start
+            // confirmation is not locked into a stale "Set up" banner before devices finish loading.
+            guard let fallbackHasInput = self.cachedFallbackHasInputDevice else {
+                return .busy
+            }
+            guard fallbackHasInput else { return .needsSetup(.noInputDevice) }
+        }
         guard MeetingStorageReadiness.hasSufficientFreeSpace() else { return .needsSetup(.storage) }
         return .ready
+    }
+
+    private func scheduleFallbackInputRefreshIfNeeded() {
+        guard self.fallbackRefreshTask == nil else { return }
+        if let last = self.lastFallbackRefreshAt,
+           Date().timeIntervalSince(last) < Self.fallbackRefreshInterval
+        {
+            return
+        }
+        self.lastFallbackRefreshAt = Date()
+        self.fallbackRefreshTask = Task.detached(priority: .utility) { [weak self] in
+            let available = AudioDevice.getDefaultInputDevice() != nil || !AudioDevice.listInputDevices().isEmpty
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.cachedFallbackHasInputDevice = available
+                self.fallbackRefreshTask = nil
+            }
+        }
     }
 }
 

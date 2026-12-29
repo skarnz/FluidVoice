@@ -2386,6 +2386,30 @@ final class SettingsStore: ObservableObject {
         }
     }
 
+    /// Proactive pre-meeting floating banner ("Join & Record") before scheduled calendar meetings (default: ON when calendar connected).
+    var meetingUpcomingPromptEnabled: Bool {
+        get {
+            guard self.defaults.object(forKey: Keys.meetingUpcomingPromptEnabled) != nil else { return true }
+            return self.defaults.bool(forKey: Keys.meetingUpcomingPromptEnabled)
+        }
+        set {
+            objectWillChange.send()
+            self.defaults.set(newValue, forKey: Keys.meetingUpcomingPromptEnabled)
+        }
+    }
+
+    /// How many seconds before a scheduled meeting start to show the proactive pre-meeting banner (default: 120s / 2 min).
+    var meetingUpcomingLeadSeconds: TimeInterval {
+        get {
+            let stored = self.defaults.double(forKey: Keys.meetingUpcomingLeadSeconds)
+            return stored > 0 ? min(max(stored, 30), 600) : 120
+        }
+        set {
+            objectWillChange.send()
+            self.defaults.set(min(max(newValue, 30), 600), forKey: Keys.meetingUpcomingLeadSeconds)
+        }
+    }
+
     var preferredOutputDeviceUID: String? {
         get { self.defaults.string(forKey: Keys.preferredOutputDeviceUID) }
         set { self.defaults.set(newValue, forKey: Keys.preferredOutputDeviceUID) }
@@ -6437,6 +6461,8 @@ private extension SettingsStore {
         static let meetingCalendarDisabledIDs = "MeetingCalendarDisabledIDs"
         static let meetingCalendarPromptDismissed = "MeetingCalendarPromptDismissed"
         static let meetingCalendarOrder = "MeetingCalendarOrder"
+        static let meetingUpcomingPromptEnabled = "MeetingUpcomingPromptEnabled"
+        static let meetingUpcomingLeadSeconds = "MeetingUpcomingLeadSeconds"
         static let microphoneSelectionMode = "MicrophoneSelectionMode"
         // Keep the original persisted key so existing installs migrate in place.
         static let microphoneSelectionMigrationVersion = "AppOnlyMicrophoneSelectionMigrationVersion"

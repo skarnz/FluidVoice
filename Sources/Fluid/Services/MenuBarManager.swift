@@ -50,6 +50,8 @@ final class MenuBarManager: NSObject, ObservableObject, NSMenuDelegate {
     private var meetingStatusMenuItem: NSMenuItem?
     private var openMeetingTranscriptionMenuItem: NSMenuItem?
     private var meetingMenuSeparator: NSMenuItem?
+    private var upcomingMeetingMenuItems: [NSMenuItem] = []
+    private var upcomingMeetingEventsByID: [String: MeetingCalendarEvent] = [:]
     private var meetingMenuPresentation = MeetingMenuPresentation()
     private var meetingStopRequested = false
     private var stopMeetingRecordingHandler: (() -> Void)?
@@ -1199,9 +1201,112 @@ final class MenuBarManager: NSObject, ObservableObject, NSMenuDelegate {
 
     func menuWillOpen(_ menu: NSMenu) {
         if menu === self.menu {
+            self.refreshUpcomingMeetingMenuItems()
             self.updateMenuItemsText()
             self.refreshMicrophoneMenu()
         }
+    }
+
+    private func refreshUpcomingMeetingMenuItems() {
+        guard let menu = self.menu else { return }
+        for item in self.upcomingMeetingMenuItems {
+            menu.removeItem(item)
+        }
+        self.upcomingMeetingMenuItems.removeAll()
+        self.upcomingMeetingEventsByID.removeAll()
+
+        guard SettingsStore.shared.fluidMeetEnabled,
+              SettingsStore.shared.meetingCalendarEnabled,
+              !AppServices.shared.hasActiveMeetingSessionActivity
+        else { return }
+
+        let now = Date()
+        let events = AppServices.shared.meetingCalendarStore.upcomingMeetings(at: now, limit: 3, requireLikelyMeeting: true)
+        guard !events.isEmpty else { return }
+
+        var inserted: [NSMenuItem] = []
+        let header = NSMenuItem(title: "Upcoming Meetings", action: nil, keyEquivalent: "")
+        header.isEnabled = false
+        inserted.append(header)
+
+        for event in events {
+            self.upcomingMeetingEventsByID[event.id] = event
+            let timeText = event.start.formatted(date: .omitted, time: .shortened)
+            let suffix: String
+            if event.start <= now {
+                suffix = " (now)"
+            } else {
+                let mins = Int(ceil(event.start.timeIntervalSince(now) / 60))
+                suffix = mins <= 60 ? " (in \(mins)m)" : ""
+            }
+            let hasJoinURL = event.primaryJoinLink?.joinURL != nil
+            let item = NSMenuItem(
+                title: "\(timeText) · \(event.title)\(suffix)",
+                action: hasJoinURL ? #selector(self.joinAndRecordUpcomingMeeting(_:)) : #selector(self.recordUpcomingMeeting(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = event.id
+
+            let submenu = NSMenu()
+            if hasJoinURL {
+                let joinAndRecord = NSMenuItem(
+                    title: "Join & Record",
+                    action: #selector(self.joinAndRecordUpcomingMeeting(_:)),
+                    keyEquivalent: ""
+                )
+                joinAndRecord.target = self
+                joinAndRecord.representedObject = event.id
+                submenu.addItem(joinAndRecord)
+
+                let joinOnly = NSMenuItem(
+                    title: "Join Only",
+                    action: #selector(self.joinUpcomingMeetingOnly(_:)),
+                    keyEquivalent: ""
+                )
+                joinOnly.target = self
+                joinOnly.representedObject = event.id
+                submenu.addItem(joinOnly)
+            }
+            let recordOnly = NSMenuItem(
+                title: hasJoinURL ? "Record Without Joining" : "Record",
+                action: #selector(self.recordUpcomingMeeting(_:)),
+                keyEquivalent: ""
+            )
+            recordOnly.target = self
+            recordOnly.representedObject = event.id
+            submenu.addItem(recordOnly)
+            item.submenu = submenu
+            inserted.append(item)
+        }
+
+        inserted.append(.separator())
+        for (offset, item) in inserted.enumerated() {
+            menu.insertItem(item, at: offset)
+        }
+        self.upcomingMeetingMenuItems = inserted
+    }
+
+    @objc private func joinAndRecordUpcomingMeeting(_ sender: NSMenuItem) {
+        guard let eventID = sender.representedObject as? String,
+              let event = self.upcomingMeetingEventsByID[eventID]
+        else { return }
+        AppServices.shared.startMeetingRecording(for: event, openJoinLink: true)
+    }
+
+    @objc private func recordUpcomingMeeting(_ sender: NSMenuItem) {
+        guard let eventID = sender.representedObject as? String,
+              let event = self.upcomingMeetingEventsByID[eventID]
+        else { return }
+        AppServices.shared.startMeetingRecording(for: event, openJoinLink: false)
+    }
+
+    @objc private func joinUpcomingMeetingOnly(_ sender: NSMenuItem) {
+        guard let eventID = sender.representedObject as? String,
+              let event = self.upcomingMeetingEventsByID[eventID],
+              let url = event.primaryJoinLink?.joinURL
+        else { return }
+        NSWorkspace.shared.open(url)
     }
 
     private func refreshMicrophoneMenu() {

@@ -1,6 +1,6 @@
-@testable import FluidVoice_Debug
 import AVFoundation
 import CoreMedia
+@testable import FluidVoice_Debug
 import Foundation
 import XCTest
 
@@ -121,7 +121,7 @@ final class MeetingPCMStoragePolicyTests: XCTestCase {
         XCTAssertLessThan(extrapolatedHourlyMB, 100.0, "Active two-track recording should be <100 MB/hr (got \(extrapolatedHourlyMB) MB/hr)")
     }
 
-    func testStartupSweepPurgesRawAudioUnderAfterTranscriptionWhileKeepingTranscriptAndNotes() async throws {
+    func testStartupExpiredAudioCheckIsReadOnlyAndDetectsExpiredAndLeftoverAudio() async throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("FluidVoice-Sweep-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -183,15 +183,32 @@ final class MeetingPCMStoragePolicyTests: XCTestCase {
         try await store.save(session)
         XCTAssertTrue(FileManager.default.fileExists(atPath: trackFile.path))
 
-        await MeetingSessionCoordinator.sweepExpiredAudioOnStartup(store: store, policy: .afterTranscription)
+        // Under `.never`, nothing is expired.
+        let hasUnderNever = await MeetingSessionCoordinator.hasExpiredAudioOnDisk(store: store, policy: .never)
+        XCTAssertFalse(hasUnderNever)
 
-        XCTAssertFalse(FileManager.default.fileExists(atPath: trackFile.path), "raw audio must be purged")
-        let loaded = try await store.load(id: session.id)
-        let reloaded = try XCTUnwrap(loaded)
-        XCTAssertNotNil(reloaded.retention.audioDeletedAt)
-        XCTAssertEqual(reloaded.notes, "Important decisions here")
-        XCTAssertEqual(reloaded.transcriptSegments.first?.text, "Let's ship this today.")
-        XCTAssertTrue(reloaded.audioTracks.allSatisfy(\.chunks.isEmpty))
+        // Under `.afterTranscription`, startup check detects expired audio without mutating disk or manifest.
+        let hasUnderAfterTranscription = await MeetingSessionCoordinator.hasExpiredAudioOnDisk(
+            store: store,
+            policy: .afterTranscription
+        )
+        XCTAssertTrue(hasUnderAfterTranscription)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: trackFile.path), "read-only startup check must not delete files directly")
+        let loadedUnchanged = try await store.load(id: session.id)
+        let unchanged = try XCTUnwrap(loadedUnchanged)
+        XCTAssertNil(unchanged.retention.audioDeletedAt)
+        XCTAssertEqual(unchanged.notes, "Important decisions here")
+        XCTAssertEqual(unchanged.transcriptSegments.first?.text, "Let's ship this today.")
+
+        // Once audioDeletedAt is set, leftover files still trigger sweep; removing them clears the check.
+        session.retention.audioDeletedAt = Date()
+        try await store.save(session)
+        let hasLeftover = await MeetingSessionCoordinator.hasExpiredAudioOnDisk(store: store, policy: .never)
+        XCTAssertTrue(hasLeftover)
+
+        try await store.deleteAudioFiles(for: session.id)
+        let hasAfterDelete = await MeetingSessionCoordinator.hasExpiredAudioOnDisk(store: store, policy: .afterTranscription)
+        XCTAssertFalse(hasAfterDelete)
     }
 
     private static func makeSampleBuffer(
@@ -248,8 +265,9 @@ final class MeetingPCMStoragePolicyTests: XCTestCase {
         ) == noErr, let blockBuffer else {
             throw NSError(domain: "Test", code: 2)
         }
-        _ = samples.withUnsafeBytes { raw in
-            CMBlockBufferReplaceDataBytes(with: raw.baseAddress!, blockBuffer: blockBuffer, offsetIntoDestination: 0, dataLength: byteCount)
+        samples.withUnsafeBytes { raw in
+            guard let baseAddress = raw.baseAddress else { return }
+            _ = CMBlockBufferReplaceDataBytes(with: baseAddress, blockBuffer: blockBuffer, offsetIntoDestination: 0, dataLength: byteCount)
         }
         var timing = CMSampleTimingInfo(
             duration: CMTime(value: 1, timescale: CMTimeScale(sampleRate)),

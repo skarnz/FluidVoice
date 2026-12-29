@@ -133,6 +133,33 @@ nonisolated struct MeetingCalendarEvent: Codable, Equatable, Identifiable {
     var isDeclinedByCurrentUser: Bool {
         self.currentUser?.response == .declined
     }
+
+    /// Best launchable call link on this invite (prefers links carrying a full join URL and room).
+    var primaryJoinLink: MeetingCallLink? {
+        let links = self.callLinks ?? []
+        return links.first(where: { $0.joinURL != nil && $0.room != nil })
+            ?? links.first(where: { $0.joinURL != nil })
+            ?? links.first
+    }
+
+    /// True for events that look like an actual meeting rather than a solo focus/lunch block.
+    var isLikelyMeeting: Bool {
+        !(self.callLinks ?? []).isEmpty || !self.otherAttendees.isEmpty || (self.unnamedAttendeeCount ?? 0) > 0
+    }
+
+    /// Compact human-readable attendee summary for upcoming banners and cards (e.g. "Alex, Sarah +2").
+    var attendeeSummary: String? {
+        let names = self.otherAttendees.map(\.displayName)
+        let unnamed = self.unnamedAttendeeCount ?? 0
+        guard !names.isEmpty || unnamed > 0 else { return nil }
+        if names.isEmpty {
+            return unnamed == 1 ? "1 guest" : "\(unnamed) guests"
+        }
+        let shown = names.prefix(2)
+        let extra = (names.count - shown.count) + unnamed
+        let base = shown.joined(separator: ", ")
+        return extra > 0 ? "\(base) +\(extra)" : base
+    }
 }
 
 nonisolated struct MeetingCalendarLink: Codable, Equatable {

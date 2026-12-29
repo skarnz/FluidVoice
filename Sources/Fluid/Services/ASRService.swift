@@ -3800,14 +3800,17 @@ final class ASRService: ObservableObject {
             self.benchmarkLog("silence_gate eligible=false skip=false reason=streaming_preview")
         }
 
-        // Pad sub-1s buffers with trailing silence so short utterances (e.g.
-        // "yes", "stop") still transcribe. whisper.cpp asserts on buffers
+        // Append 250 ms of trailing silence unconditionally so TDT/seq2seq
+        // decoders flush final syllables instead of clipping speech on key-up,
+        // then pad sub-1s buffers up to 1s. whisper.cpp asserts on buffers
         // shorter than 1s; every other provider handles silence padding
         // without issue, so we pad unconditionally rather than branching per
         // provider.
+        let originalCount = pcm.count
+        let trailingSilenceSamples = 4_000
+        pcm.append(contentsOf: repeatElement(0.0, count: trailingSilenceSamples))
         let minSamples = 16_000
         if pcm.count < minSamples {
-            let originalCount = pcm.count
             pcm.append(contentsOf: repeatElement(0.0, count: minSamples - pcm.count))
             DebugLogger.shared.debug(
                 "stop(): padded short audio with silence (\(originalCount) → \(pcm.count) samples)",
@@ -7947,6 +7950,173 @@ private extension ASRService {
 // conversion, levels, and session-safe delivery without touching ASRService from
 // a realtime callback.
 
+/// Real-time-safe streaming Blackman-windowed sinc low-pass resampler.
+/// Attenuates out-of-band frequencies above the 16 kHz Nyquist (8 kHz) by >60 dB
+/// before decimation while keeping continuous phase across arbitrary chunks.
+nonisolated struct StreamingAntiAliasedResampler: Sendable {
+    static let defaultTargetSampleRate = 16_000.0
+    static let baseHalfWidth = 12
+    static let cutoffFraction = 0.45
+
+    let targetSampleRate: Double
+
+    private var sourceSampleRate: Double = 0
+    private var resampleHistory: [Float] = []
+    private var historyStartIndex: Int64 = 0
+    private var outputSampleCount: Int64 = 0
+    private var resamplePhase: Double = 0
+    private var didSeedInitialHistory = false
+    private var cachedIntegerKernel: [Double] = []
+    private var cachedIntegerHalfWidth = 0
+
+    init(targetSampleRate: Double = StreamingAntiAliasedResampler.defaultTargetSampleRate) {
+        self.targetSampleRate = targetSampleRate
+    }
+
+    mutating func reset() {
+        self.sourceSampleRate = 0
+        self.resampleHistory.removeAll(keepingCapacity: true)
+        self.historyStartIndex = 0
+        self.outputSampleCount = 0
+        self.resamplePhase = 0
+        self.didSeedInitialHistory = false
+        self.cachedIntegerKernel.removeAll(keepingCapacity: true)
+        self.cachedIntegerHalfWidth = 0
+    }
+
+    mutating func process(_ samples: [Float], sourceSampleRate: Double) -> [Float] {
+        guard samples.isEmpty == false, sourceSampleRate > 0 else { return [] }
+        if abs(self.sourceSampleRate - sourceSampleRate) > 0.5 {
+            self.reset()
+            self.sourceSampleRate = sourceSampleRate
+            self.prepareCachedKernelIfNeeded(sourceSampleRate: sourceSampleRate)
+        }
+        if abs(sourceSampleRate - self.targetSampleRate) < 0.5 {
+            return samples
+        }
+
+        let step = sourceSampleRate / self.targetSampleRate
+        let scale = max(1.0, step)
+        let radius = Double(Self.baseHalfWidth) * scale
+        let halfWidth = Int(ceil(radius))
+        let cutoff = Self.cutoffFraction / scale
+
+        if self.didSeedInitialHistory == false {
+            // Seed left boundary with the opening sample so causal FIR evaluation
+            // produces zero Gibbs overshoot on step edges and preserves exact DC gain.
+            let seedCount = 2 * halfWidth
+            self.resampleHistory = [Float](repeating: samples[0], count: seedCount)
+            self.historyStartIndex = -Int64(seedCount)
+            self.didSeedInitialHistory = true
+        }
+
+        self.resampleHistory.append(contentsOf: samples)
+        let historyCount = self.resampleHistory.count
+        var output: [Float] = []
+        output.reserveCapacity(max(1, Int(ceil(Double(samples.count) / step)) + 1))
+
+        let useIntegerKernel = self.cachedIntegerKernel.isEmpty == false
+
+        while true {
+            let globalPosition = Double(self.outputSampleCount) * step - radius
+            let localPosition = globalPosition - Double(self.historyStartIndex)
+            guard localPosition + radius < Double(historyCount) else { break }
+
+            let sample: Float
+            if useIntegerKernel {
+                sample = self.evaluateIntegerKernel(at: Int(localPosition.rounded()), historyCount: historyCount)
+            } else {
+                sample = self.evaluateGeneralKernel(
+                    at: localPosition,
+                    radius: radius,
+                    cutoff: cutoff,
+                    historyCount: historyCount
+                )
+            }
+            output.append(sample)
+            self.outputSampleCount += 1
+        }
+
+        let nextGlobalPosition = Double(self.outputSampleCount) * step - radius
+        let nextLocalPosition = nextGlobalPosition - Double(self.historyStartIndex)
+        let dropCount = min(historyCount, max(0, Int(floor(nextLocalPosition - radius))))
+        if dropCount > 0 {
+            self.resampleHistory.removeFirst(dropCount)
+            self.historyStartIndex += Int64(dropCount)
+        }
+        self.resamplePhase = nextGlobalPosition - Double(self.historyStartIndex)
+
+        return output
+    }
+
+    private mutating func prepareCachedKernelIfNeeded(sourceSampleRate: Double) {
+        guard abs(sourceSampleRate - self.targetSampleRate) >= 0.5 else { return }
+        let step = sourceSampleRate / self.targetSampleRate
+        guard step >= 1.0, abs(step - step.rounded()) < 1e-9 else { return }
+
+        let radius = Double(Self.baseHalfWidth) * step
+        let halfWidth = Int(radius.rounded())
+        let cutoff = Self.cutoffFraction / step
+        var rawWeights = [Double](repeating: 0, count: 2 * halfWidth + 1)
+        var weightSum = 0.0
+        for offset in -halfWidth...halfWidth {
+            let weight = Self.blackmanSincWeight(offset: Double(offset), radius: radius, cutoff: cutoff)
+            rawWeights[offset + halfWidth] = weight
+            weightSum += weight
+        }
+        guard weightSum > 0 else { return }
+        self.cachedIntegerKernel = rawWeights.map { $0 / weightSum }
+        self.cachedIntegerHalfWidth = halfWidth
+    }
+
+    private func evaluateIntegerKernel(at center: Int, historyCount: Int) -> Float {
+        let halfWidth = self.cachedIntegerHalfWidth
+        let startIndex = center - halfWidth
+        guard startIndex >= 0, center + halfWidth < historyCount else {
+            return 0
+        }
+        var sum = 0.0
+        for tap in 0..<self.cachedIntegerKernel.count {
+            sum += Double(self.resampleHistory[startIndex + tap]) * self.cachedIntegerKernel[tap]
+        }
+        return Float(sum)
+    }
+
+    private func evaluateGeneralKernel(
+        at localPosition: Double,
+        radius: Double,
+        cutoff: Double,
+        historyCount: Int
+    ) -> Float {
+        let startIndex = max(0, Int(ceil(localPosition - radius)))
+        let endIndex = min(historyCount - 1, Int(floor(localPosition + radius)))
+        guard startIndex <= endIndex else { return 0 }
+
+        var sum = 0.0
+        var weightSum = 0.0
+        for index in startIndex...endIndex {
+            let weight = Self.blackmanSincWeight(
+                offset: Double(index) - localPosition,
+                radius: radius,
+                cutoff: cutoff
+            )
+            sum += Double(self.resampleHistory[index]) * weight
+            weightSum += weight
+        }
+        return weightSum > 0 ? Float(sum / weightSum) : 0
+    }
+
+    private static func blackmanSincWeight(offset: Double, radius: Double, cutoff: Double) -> Double {
+        let u = offset / radius
+        guard abs(u) < 1.0 else { return 0.0 }
+        let cosPiU = cos(.pi * u)
+        let window = 0.42 + 0.5 * cosPiU + 0.08 * (2.0 * cosPiU * cosPiU - 1.0)
+        let sincArg = 2.0 * cutoff * offset
+        let sinc = abs(sincArg) < 1e-9 ? 1.0 : sin(.pi * sincArg) / (.pi * sincArg)
+        return sinc * window
+    }
+}
+
 final nonisolated class AudioCapturePipeline: @unchecked Sendable {
     private let audioBuffer: ThreadSafeAudioBuffer
     private let onFirstAudio: (Int, UInt64, Int, Int, Double, Int, Int) -> Void
@@ -7963,10 +8133,7 @@ final nonisolated class AudioCapturePipeline: @unchecked Sendable {
     private var recordingAttemptID: UInt64 = 0
     private var recordingStartHostTime: UInt64 = 0
     private var recordingStopHostTime: UInt64?
-    private var resampleSourceRate: Double = 0
-    private var resampleSourceFrameCursor: Int64 = 0
-    private var resampleNextSourcePosition: Double = 0
-    private var resamplePreviousSample: Float?
+    private var resampler = StreamingAntiAliasedResampler()
     private var lastInputSampleEnd: Int64?
     private var captureHealthSampleCount: Int = 0
     private var captureHealthTotalSampleCount: Int = 0
@@ -8293,10 +8460,7 @@ final nonisolated class AudioCapturePipeline: @unchecked Sendable {
     }
 
     private func resetResamplerLocked() {
-        self.resampleSourceRate = 0
-        self.resampleSourceFrameCursor = 0
-        self.resampleNextSourcePosition = 0
-        self.resamplePreviousSample = nil
+        self.resampler.reset()
     }
 
     /// Remove muted samples before resampling, streaming, or history storage. Reset
@@ -8361,60 +8525,14 @@ final nonisolated class AudioCapturePipeline: @unchecked Sendable {
         self.captureHealthPeak = 0
     }
 
-    /// Stateful linear resampling keeps fractional phase across small hardware
-    /// callbacks. Stateless per-packet conversion silently shortens 44.1 kHz
-    /// recordings and introduces a discontinuity at every device cycle.
+    /// Stateful Blackman-windowed sinc anti-aliasing resampling keeps continuous
+    /// fractional phase across small hardware callbacks and attenuates energy
+    /// above the 16 kHz Nyquist (8 kHz) before decimation.
     private func resampleTo16kLocked(
         _ samples: [Float],
         sourceSampleRate: Double
     ) -> [Float] {
-        guard samples.isEmpty == false else { return [] }
-        if abs(self.resampleSourceRate - sourceSampleRate) > 0.5 {
-            self.resetResamplerLocked()
-            self.resampleSourceRate = sourceSampleRate
-        }
-        if sourceSampleRate == 16_000.0 {
-            return samples
-        }
-
-        let chunkStart = Double(self.resampleSourceFrameCursor)
-        let chunkEnd = chunkStart + Double(samples.count)
-        let step = sourceSampleRate / 16_000.0
-        var output: [Float] = []
-        output.reserveCapacity(Int(ceil(Double(samples.count) / step)) + 1)
-
-        while self.resampleNextSourcePosition < chunkEnd {
-            let lowerFrame = Int64(floor(self.resampleNextSourcePosition))
-            let fraction = Float(self.resampleNextSourcePosition - Double(lowerFrame))
-            let localLower = lowerFrame - self.resampleSourceFrameCursor
-
-            let lowerSample: Float
-            let upperSample: Float
-            if localLower < 0 {
-                guard localLower == -1,
-                      let previousSample = self.resamplePreviousSample
-                else { break }
-                lowerSample = previousSample
-                upperSample = samples[0]
-            } else {
-                let index = Int(localLower)
-                guard index < samples.count else { break }
-                lowerSample = samples[index]
-                if fraction == 0 {
-                    upperSample = lowerSample
-                } else {
-                    guard index + 1 < samples.count else { break }
-                    upperSample = samples[index + 1]
-                }
-            }
-
-            output.append(lowerSample + (upperSample - lowerSample) * fraction)
-            self.resampleNextSourcePosition += step
-        }
-
-        self.resampleSourceFrameCursor += Int64(samples.count)
-        self.resamplePreviousSample = samples.last
-        return output
+        self.resampler.process(samples, sourceSampleRate: sourceSampleRate)
     }
 
     private func measureAudioLevel(_ samples: [Float]) -> (level: CGFloat, rms: Float, peak: Float) {

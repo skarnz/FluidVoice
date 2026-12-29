@@ -9,7 +9,9 @@ import Foundation
 @MainActor
 final class MeetingAutoDetector {
     /// Explicitly nonisolated: on macOS 15.4+ the synthesized main-actor deinit can abort until the OS runtime has the fix (swiftlang/swift#88036).
-    nonisolated deinit {}
+    nonisolated deinit {
+        self.transientObserverBag.removeAll()
+    }
 
     // MARK: - Tunables (Phase A plan v2)
 
@@ -275,9 +277,10 @@ final class MeetingAutoDetector {
     }
 
     private var shouldPollAudio: Bool {
-        // A snapshot costs dozens of CoreAudio and LaunchServices calls. With no native meeting
-        // app running and nothing being watched, nothing reads it, so skip it while idle.
+        // A snapshot costs dozens of CoreAudio and LaunchServices calls. Poll when a native
+        // meeting app or an enabled Tier-2 browser is running, or when a recording is being watched.
         (self.isNativeDetectionEnabled() && self.records.values.contains { $0.tier == .nativeTier1 })
+            || (self.isBrowserDetectionEnabled() && self.records.values.contains { $0.tier == .browserTier2 })
             || self.watchedRecording != nil
             || (self.recordingAwaitingCall != nil && self.isBrowserDetectionEnabled())
     }
@@ -383,6 +386,12 @@ final class MeetingAutoDetector {
         let frontmostPID = self.workspaceEvents.frontmostProcessID
         for pid in self.records.keys {
             guard var record = self.records[pid] else { continue }
+            // System-daemon call apps (FaceTime, Continuity Phone) and desktop chat apps
+            // (Slack, Discord, WhatsApp) keep windows open outside calls and require verified
+            // process-owned or daemon audio rather than unrelated device-wide mic edges.
+            if MeetingAppRegistry.requiresProcessOwnedAudio(bundleIdentifier: record.bundleIdentifier) {
+                continue
+            }
             // A browser the user has been sitting in for minutes (Calendar → Meet) never re-activates;
             // being in front at the moment the mic opens is equally strong evidence because the tab
             // URL still gates confirmation. Native apps keep the activation rule: Teams and Webex
@@ -409,7 +418,7 @@ final class MeetingAutoDetector {
         else { return }
         let candidates = self.records.filter { $0.value.tier == .nativeTier1 && self.shouldObserve($0.value) }
         let waiting = self.recordingAwaitingCall
-        let waitingBrowsers = waiting == nil ? [:] : self.records.filter { $0.value.tier == .browserTier2 && self.shouldObserve($0.value) }
+        let observedBrowsers = self.records.filter { $0.value.tier == .browserTier2 && self.shouldObserve($0.value) }
         let snapshot = await self.audioProcessActivity.snapshot()
         guard !Task.isCancelled,
               expectedRunGeneration.map({ self.isCurrentRun($0) && self.shouldPollAudio }) ?? true
@@ -429,32 +438,67 @@ final class MeetingAutoDetector {
             DebugLogger.shared.info("audio-query-recovered native activity reconciliation resumed", source: "MeetingAutoDetector")
         }
         self.audioQueryUnknown = false
-        // Our own microphone is already open. A browser joining later may produce no new
-        // device-wide edge, so use the existing process snapshot to attribute its input.
-        let browserInputByPID = waitingBrowsers.isEmpty ? nil : MeetingAudioProcessResolver.activeOwnerInputByPID(
+        // Per-process browser input confirms browser calls even when a global 0->1 mic edge was
+        // missed because another app (or our own recording) already held the microphone open.
+        let browserInputByPID = observedBrowsers.isEmpty ? nil : MeetingAudioProcessResolver.activeOwnerInputByPID(
             snapshot: snapshot, owning: MeetingAppRegistry.isBrowserApp(bundleIdentifier:)
         )
-        for (pid, record) in waitingBrowsers {
-            guard let waiting, self.recordingAwaitingCall?.sessionID == waiting.sessionID,
-                  self.records[pid]?.incarnation == record.incarnation,
+        for (pid, record) in observedBrowsers {
+            guard self.records[pid]?.incarnation == record.incarnation,
                   self.shouldObserve(record)
             else { continue }
-            let active = browserInputByPID.map {
-                Self.browserHoldsMicrophone(bundleIdentifier: record.bundleIdentifier, pid: pid, owners: snapshot.owners, inputByPID: $0) == true
-            } == true
-            self.records[pid]?.processAudioWasActive = active
-            self.records[pid]?.processAudioInactiveAt = active ? nil : now
+            if let waiting {
+                guard self.recordingAwaitingCall?.sessionID == waiting.sessionID else { continue }
+                let active = browserInputByPID.map {
+                    Self.browserHoldsMicrophone(bundleIdentifier: record.bundleIdentifier, pid: pid, owners: snapshot.owners, inputByPID: $0) == true
+                } == true
+                self.records[pid]?.processAudioWasActive = active
+                self.records[pid]?.processAudioInactiveAt = active ? nil : now
+                if active {
+                    self.records[pid]?.audioEvidenceAt = now
+                    self.records[pid]?.audioEvidenceSource = .process
+                    if self.workspaceEvents.frontmostProcessID == pid { self.records[pid]?.lastFrontmostAt = now }
+                }
+                continue
+            }
+            guard let browserInputByPID else {
+                self.records[pid]?.processAudioInactiveAt = nil
+                continue
+            }
+            let active = Self.browserHoldsMicrophone(
+                bundleIdentifier: record.bundleIdentifier,
+                pid: pid,
+                owners: snapshot.owners,
+                inputByPID: browserInputByPID
+            ) == true
             if active {
+                self.records[pid]?.processAudioWasActive = true
+                self.records[pid]?.processAudioInactiveAt = nil
                 self.records[pid]?.audioEvidenceAt = now
                 self.records[pid]?.audioEvidenceSource = .process
-                if self.workspaceEvents.frontmostProcessID == pid { self.records[pid]?.lastFrontmostAt = now }
+                if self.workspaceEvents.frontmostProcessID == pid {
+                    self.records[pid]?.lastFrontmostAt = now
+                }
+                self.attemptConfirm(pid: pid, at: now)
+            } else if self.records[pid]?.processAudioWasActive == true {
+                self.records[pid]?.processAudioWasActive = false
+                self.records[pid]?.processAudioInactiveAt = now
+                if self.records[pid]?.audioEvidenceSource == .process {
+                    self.records[pid]?.audioEvidenceAt = nil
+                    self.records[pid]?.audioEvidenceSource = nil
+                }
             }
         }
+        let ambiguousDaemonPIDs = MeetingAudioProcessResolver.ambiguousSystemCallDaemonOwnerPIDs(snapshot: snapshot)
         for (pid, record) in candidates {
             guard !Task.isCancelled,
                   expectedRunGeneration.map({ self.isCurrentRun($0) && self.shouldObserve(record) }) ?? true,
                   self.records[pid]?.incarnation == record.incarnation
             else { continue }
+            if ambiguousDaemonPIDs.contains(pid) {
+                self.records[pid]?.processAudioInactiveAt = nil
+                continue
+            }
             let isActive = activeInputByPID[pid] != nil
             let hasInput = activeInputByPID[pid] == true
             guard !isActive || snapshot.owners.contains(where: { $0.processID == pid && $0.bundleIdentifier == record.bundleIdentifier }) else { continue }
@@ -477,7 +521,7 @@ final class MeetingAutoDetector {
         // Consider the complete snapshot before choosing an end watch. Iteration order must
         // not select the first of two simultaneous calls.
         if let waiting, self.recordingAwaitingCall?.sessionID == waiting.sessionID {
-            for pid in Array(candidates.keys) + Array(waitingBrowsers.keys) {
+            for pid in Array(candidates.keys) + Array(observedBrowsers.keys) {
                 guard self.recordingAwaitingCall != nil else { break }
                 self.attemptConfirm(pid: pid, at: now)
             }
@@ -1230,11 +1274,67 @@ final class MeetingAutoDetector {
         }
     }
 
-    private var transientDisarmObservers: [NSObjectProtocol] = []
+    /// Re-arms currently running registry apps after wake or unlock so long-running apps
+    /// disarmed on sleep/lock do not stay invisible until manually relaunched or switched.
+    func rearmAfterWakeOrUnlock(at now: Date? = nil) {
+        let timestamp = now ?? self.clock.now()
+        let backfill = self.workspaceEvents.runningRegistryApps {
+            MeetingAppRegistry.tier(forBundleIdentifier: $0) != nil
+        }
+        self.handleBackfill(backfill)
+        if let frontmostPID = self.workspaceEvents.frontmostProcessID,
+           self.records[frontmostPID] != nil
+        {
+            self.records[frontmostPID]?.lastFrontmostAt = timestamp
+        }
+    }
+
+    private final nonisolated class TransientObserverBag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var workspaceObservers: [NSObjectProtocol] = []
+        private var distributedObservers: [NSObjectProtocol] = []
+
+        func replace(workspace: [NSObjectProtocol], distributed: [NSObjectProtocol]) {
+            let old = self.lock.withLock { () -> ([NSObjectProtocol], [NSObjectProtocol]) in
+                let prev = (self.workspaceObservers, self.distributedObservers)
+                self.workspaceObservers = workspace
+                self.distributedObservers = distributed
+                return prev
+            }
+            Self.remove(workspace: old.0, distributed: old.1)
+        }
+
+        func removeAll() {
+            let old = self.lock.withLock { () -> ([NSObjectProtocol], [NSObjectProtocol]) in
+                let prev = (self.workspaceObservers, self.distributedObservers)
+                self.workspaceObservers = []
+                self.distributedObservers = []
+                return prev
+            }
+            Self.remove(workspace: old.0, distributed: old.1)
+        }
+
+        private static func remove(workspace: [NSObjectProtocol], distributed: [NSObjectProtocol]) {
+            if !workspace.isEmpty {
+                let workspaceCenter = NSWorkspace.shared.notificationCenter
+                for observer in workspace {
+                    workspaceCenter.removeObserver(observer)
+                }
+            }
+            if !distributed.isEmpty {
+                let distributedCenter = DistributedNotificationCenter.default()
+                for observer in distributed {
+                    distributedCenter.removeObserver(observer)
+                }
+            }
+        }
+    }
+
+    private nonisolated let transientObserverBag = TransientObserverBag()
 
     private func installTransientDisarmObservers() {
         let center = NSWorkspace.shared.notificationCenter
-        self.transientDisarmObservers = [
+        let workspaceObservers: [NSObjectProtocol] = [
             center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.disarmAndClearTransientState() }
             },
@@ -1244,20 +1344,29 @@ final class MeetingAutoDetector {
             center.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.disarmAndClearTransientState() }
             },
+            center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.rearmAfterWakeOrUnlock() }
+            },
+            center.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.rearmAfterWakeOrUnlock() }
+            },
+            center.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.rearmAfterWakeOrUnlock() }
+            },
         ]
-        self.transientDisarmObservers.append(
-            DistributedNotificationCenter.default().addObserver(
+        let distributedCenter = DistributedNotificationCenter.default()
+        let distributedObservers: [NSObjectProtocol] = [
+            distributedCenter.addObserver(
                 forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main
-            ) { [weak self] _ in MainActor.assumeIsolated { self?.disarmAndClearTransientState() } }
-        )
+            ) { [weak self] _ in MainActor.assumeIsolated { self?.disarmAndClearTransientState() } },
+            distributedCenter.addObserver(
+                forName: Notification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main
+            ) { [weak self] _ in MainActor.assumeIsolated { self?.rearmAfterWakeOrUnlock() } },
+        ]
+        self.transientObserverBag.replace(workspace: workspaceObservers, distributed: distributedObservers)
     }
 
     private func removeTransientDisarmObservers() {
-        let center = NSWorkspace.shared.notificationCenter
-        for observer in self.transientDisarmObservers {
-            center.removeObserver(observer)
-            DistributedNotificationCenter.default().removeObserver(observer)
-        }
-        self.transientDisarmObservers = []
+        self.transientObserverBag.removeAll()
     }
 }

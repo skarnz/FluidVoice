@@ -43,6 +43,7 @@ nonisolated struct EventKitMeetingCalendarProvider: MeetingCalendarProviding {
     func calendars() -> [MeetingCalendarSource] {
         guard self.access() == .granted else { return [] }
         return EKEventStore().calendars(for: .event)
+            .filter { $0.type != .birthday && $0.type != .subscription }
             .map { MeetingCalendarSource(id: $0.calendarIdentifier, title: $0.title, accountTitle: $0.source.title) }
             .sorted { ($0.accountTitle, $0.title) < ($1.accountTitle, $1.title) }
     }
@@ -57,7 +58,11 @@ nonisolated struct EventKitMeetingCalendarProvider: MeetingCalendarProviding {
         let store = EKEventStore()
         // Google and Exchange events sync on a timer; this asks for a sync that later reads see.
         if !forPrompt { store.refreshSourcesIfNecessary() }
-        let predicate = store.predicateForEvents(withStart: start, end: end, calendars: nil)
+        let calendars = store.calendars(for: .event).filter {
+            $0.type != .birthday && $0.type != .subscription && !excludingCalendarIDs.contains($0.calendarIdentifier)
+        }
+        guard !calendars.isEmpty else { return [] }
+        let predicate = store.predicateForEvents(withStart: start, end: end, calendars: calendars)
         return store.events(matching: predicate).compactMap { event in
             guard !event.isAllDay, event.status != .canceled,
                   let calendarID = event.calendar?.calendarIdentifier,
@@ -79,6 +84,45 @@ nonisolated struct EventKitMeetingCalendarProvider: MeetingCalendarProviding {
                 unnamedAttendeeCount: people.unnamedCount
             )
         }
+    }
+
+    /// Reads in-progress and upcoming events with full call links and attendees using a shared store.
+    static func upcomingEvents(
+        in store: EKEventStore,
+        from start: Date,
+        until end: Date,
+        excluding ids: Set<String>,
+        refreshSources: Bool = false
+    ) -> [MeetingCalendarEvent] {
+        guard Self().access() == .granted else { return [] }
+        if refreshSources { store.refreshSourcesIfNecessary() }
+        let calendars = store.calendars(for: .event).filter {
+            $0.type != .birthday && $0.type != .subscription && !ids.contains($0.calendarIdentifier)
+        }
+        guard !calendars.isEmpty else { return [] }
+        let predicate = store.predicateForEvents(withStart: start, end: end, calendars: calendars)
+        return store.events(matching: predicate).compactMap { event in
+            guard !event.isAllDay, event.status != .canceled,
+                  let calendarID = event.calendar?.calendarIdentifier,
+                  let eventStart = event.startDate, let eventEnd = event.endDate,
+                  eventEnd > eventStart,
+                  !Self.declined(event)
+            else { return nil }
+            let title = MeetingCalendarAttendee.singleLine(event.title)
+            guard !title.isEmpty else { return nil }
+            let people = Self.attendees(of: event)
+            return MeetingCalendarEvent(
+                id: "\(event.calendarItemExternalIdentifier ?? event.eventIdentifier ?? title)|\(eventStart.timeIntervalSince1970)",
+                calendarID: calendarID,
+                title: title,
+                start: eventStart,
+                end: eventEnd,
+                callLinks: Self.callLinks(event),
+                attendees: people.attendees,
+                unnamedAttendeeCount: people.unnamedCount
+            )
+        }
+        .sorted { ($0.start, $0.end, $0.title) < ($1.start, $1.end, $1.title) }
     }
 
     /// The home page needs only titles and times. Avoid resolving links, names or addresses.

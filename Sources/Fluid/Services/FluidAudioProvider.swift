@@ -392,7 +392,7 @@ final class FluidAudioProvider: TranscriptionProvider, IncrementalStreamingPrevi
     private var explicitPronunciationMatchingEnabled: Bool {
         self.meetingOptions?.pronunciationMatchingEnabled
             ?? self.enhancementOptions?.pronunciationMatchingEnabled
-            ?? true
+            ?? SettingsStore.shared.pronunciationMatchingEnabled
     }
 
     private var automaticPronunciationMatchingEnabled: Bool {

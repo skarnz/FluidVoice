@@ -37,8 +37,23 @@ nonisolated enum MeetingAppRegistry {
         self.systemDaemonCallAppBundleIdentifiers.contains(bundleIdentifier)
     }
 
+    /// Desktop chat apps whose main window stays open all day and must never confirm on unrelated
+    /// device-wide microphone edges; they confirm only when their own process opens the microphone.
+    static let processOwnedAudioBundleIdentifiers: Set<String> = [
+        "com.tinyspeck.slackmacgap",
+        "com.hnc.Discord",
+        "net.whatsapp.WhatsApp",
+    ]
+
+    /// True for apps that must confirm via verified process-owned or system-daemon audio rather
+    /// than an unrelated device-wide microphone edge.
+    static func requiresProcessOwnedAudio(bundleIdentifier: String) -> Bool {
+        self.usesSystemCallAudioDaemon(bundleIdentifier: bundleIdentifier)
+            || self.processOwnedAudioBundleIdentifiers.contains(bundleIdentifier)
+    }
+
     /// Bundle identifiers for browsers eligible for Tier 2 URL reading. Google Meet's "app" is a
-    /// Chrome/Edge PWA, not a separate bundle — it is matched via `pwaBundlePrefixes` instead.
+    /// Chrome/Edge/Brave/Safari PWA, not a separate bundle — it is matched via `pwaBundlePrefixes` instead.
     static let browserBundleIdentifiers: Set<String> = [
         "com.google.Chrome",
         "com.apple.Safari",
@@ -55,13 +70,21 @@ nonisolated enum MeetingAppRegistry {
     static let pwaBundlePrefixes: [String] = [
         "com.google.Chrome.app.",
         "com.microsoft.edgemac.app.",
+        "com.brave.Browser.app.",
+        "com.apple.Safari.WebApp.",
     ]
 
     /// A browser web app such as Google Meet's runs inside its browser, which is the process that
     /// actually holds the microphone. Nil for anything that is not such a web app.
     static func parentBrowser(ofWebApp bundleIdentifier: String) -> String? {
         guard let prefix = self.pwaBundlePrefixes.first(where: { bundleIdentifier.hasPrefix($0) }) else { return nil }
-        return String(prefix.dropLast(".app.".count))
+        if prefix.hasSuffix(".WebApp.") {
+            return String(prefix.dropLast(".WebApp.".count))
+        }
+        if prefix.hasSuffix(".app.") {
+            return String(prefix.dropLast(".app.".count))
+        }
+        return nil
     }
 
     static func tier(forBundleIdentifier bundleIdentifier: String) -> MeetingDetectionTier? {
@@ -217,12 +240,18 @@ nonisolated enum MeetingInCallURLMatcher {
     }
 
     private static func matchesZoomPath(_ path: String) -> Bool {
-        path.hasPrefix("/j/") || path.hasPrefix("/wc/")
+        path.hasPrefix("/j/") || path.hasPrefix("/wc/") || path.hasPrefix("/s/")
     }
 
     private static func matchesTeamsPath(_ path: String) -> Bool {
         let lowered = path.lowercased()
-        return lowered.contains("meetup-join") || lowered.contains("prejoin") || lowered.contains("pre-join")
+        return lowered.contains("meetup-join")
+            || lowered.contains("prejoin")
+            || lowered.contains("pre-join")
+            || lowered.hasPrefix("/meet/")
+            || lowered.contains("/meet/")
+            || lowered == "/v2"
+            || lowered.hasPrefix("/v2/")
     }
 
     private static func matchesSlackHuddlePath(_ path: String) -> Bool {

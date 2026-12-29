@@ -1,14 +1,37 @@
 import Foundation
 
 nonisolated enum MeetingCallService: String, Codable {
-    case googleMeet, zoom, teams, webex
+    case googleMeet, zoom, teams, webex, faceTime, slackHuddle, whereby, jitsi
 
     init?(applicationBundleIdentifier: String) {
         switch applicationBundleIdentifier {
         case "us.zoom.xos": self = .zoom
         case "com.microsoft.teams2", "com.microsoft.teams": self = .teams
         case "com.cisco.webexmeetingsapp", "Cisco-Systems.Spark": self = .webex
+        case "com.apple.FaceTime": self = .faceTime
+        case "com.tinyspeck.slackmacgap": self = .slackHuddle
         default: return nil
+        }
+    }
+
+    var displayName: String {
+        switch self {
+        case .googleMeet: "Google Meet"
+        case .zoom: "Zoom"
+        case .teams: "Microsoft Teams"
+        case .webex: "Webex"
+        case .faceTime: "FaceTime"
+        case .slackHuddle: "Slack Huddle"
+        case .whereby: "Whereby"
+        case .jitsi: "Jitsi"
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .faceTime: "video.fill"
+        case .slackHuddle: "headphones"
+        default: "video.badge.waveform"
         }
     }
 }
@@ -18,24 +41,57 @@ nonisolated struct MeetingCallLink: Codable, Equatable {
     var service: MeetingCallService
     /// The room on that service, such as a Meet code or Zoom meeting number. Nil when only the service is known.
     var room: String?
+    /// Full launchable URL from the calendar invite (preserving passcodes / query parameters). Optional for backward compatibility.
+    var urlString: String? = nil
 
-    init(service: MeetingCallService, room: String? = nil) {
+    var joinURL: URL? {
+        guard let urlString,
+              let url = URL(string: urlString),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "https" || scheme == "http"
+        else { return nil }
+        return url
+    }
+
+    init(service: MeetingCallService, room: String? = nil, urlString: String? = nil) {
         self.service = service
         self.room = room
+        self.urlString = urlString
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.service == rhs.service && lhs.room == rhs.room
     }
 
     /// `path` is percent-decoded, as `URL.path` and `URLComponents.path` return it.
-    init?(host: String, path: String) {
+    init?(host: String, path: String, urlString: String? = nil) {
         let host = host.lowercased()
         let segments = path.split(separator: "/").map(String.init)
         if host == "meet.google.com" {
-            self.init(service: .googleMeet, room: Self.meetCode(segments))
+            self.init(service: .googleMeet, room: Self.meetCode(segments), urlString: urlString)
         } else if host == "zoom.us" || host.hasSuffix(".zoom.us") {
-            self.init(service: .zoom, room: Self.zoomMeetingNumber(segments))
+            self.init(service: .zoom, room: Self.zoomMeetingNumber(segments), urlString: urlString)
         } else if host == "teams.microsoft.com" || host == "teams.live.com" {
-            self.init(service: .teams, room: Self.teamsRoom(segments))
+            self.init(service: .teams, room: Self.teamsRoom(segments), urlString: urlString)
         } else if host == "webex.com" || host.hasSuffix(".webex.com") {
-            self.init(service: .webex)
+            self.init(service: .webex, urlString: urlString)
+        } else if host == "facetime.apple.com" {
+            self.init(service: .faceTime, room: segments.first?.lowercased(), urlString: urlString)
+        } else if host == "app.slack.com" || host.hasSuffix(".slack.com"),
+                  segments.contains(where: { $0.lowercased() == "huddle" })
+        {
+            let room = segments.last?.lowercased()
+            self.init(service: .slackHuddle, room: room == "huddle" ? nil : room, urlString: urlString)
+        } else if host == "whereby.com" || host.hasSuffix(".whereby.com"),
+                  let room = segments.first?.lowercased(),
+                  !["", "login", "signup", "pricing", "help", "download", "about"].contains(room)
+        {
+            self.init(service: .whereby, room: room, urlString: urlString)
+        } else if host == "meet.jit.si",
+                  let room = segments.first?.lowercased(),
+                  !["", "login", "signup", "pricing", "help", "static"].contains(room)
+        {
+            self.init(service: .jitsi, room: room, urlString: urlString)
         } else {
             return nil
         }
@@ -47,10 +103,15 @@ nonisolated struct MeetingCallLink: Codable, Equatable {
         var links: [MeetingCallLink] = []
         for match in detector.matches(in: text, range: range) {
             guard let url = match.url, let host = url.host,
-                  let link = MeetingCallLink(host: host, path: url.path),
-                  !links.contains(link)
+                  let link = MeetingCallLink(host: host, path: url.path, urlString: url.absoluteString)
             else { continue }
-            links.append(link)
+            if let existingIndex = links.firstIndex(of: link) {
+                if links[existingIndex].urlString == nil, link.urlString != nil {
+                    links[existingIndex].urlString = link.urlString
+                }
+            } else {
+                links.append(link)
+            }
         }
         return links
     }
@@ -112,10 +173,17 @@ extension MeetingAutoDetector.PromptRequest {
     }
 
     nonisolated func matchingInvite(in events: [MeetingCalendarEvent], at now: Date) -> MeetingInviteSummary? {
-        // A conflicting or linkless invite is too little evidence for naming a new call on screen.
-        guard let call = self.calendarCall,
-              case let .matched(event) = MeetingCalendarEventMatcher.match(events: events, recordingStart: now, call: call),
-              MeetingCalendarEventMatcher.isJoined(event, call: call) else { return nil }
+        if let call = self.calendarCall {
+            guard case let .matched(event) = MeetingCalendarEventMatcher.match(events: events, recordingStart: now, call: call),
+                  MeetingCalendarEventMatcher.isJoined(event, call: call) else { return nil }
+            return MeetingInviteSummary(event)
+        }
+        // Browser requests without call URL evidence must not guess a calendar title.
+        guard self.tier == .nativeTier1 else { return nil }
+        let likely = events.filter(\.isLikelyMeeting)
+        guard case let .matched(event) = MeetingCalendarEventMatcher.match(events: likely, recordingStart: now, call: nil) else {
+            return nil
+        }
         return MeetingInviteSummary(event)
     }
 }

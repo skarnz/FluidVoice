@@ -246,15 +246,37 @@ final nonisolated class MeetingCompactALACChunkSink: MeetingAudioChunkSink, @unc
 
         // Flush any buffered frames remaining in the resampler filter tail.
         if let converter = self.converter, let outputFormat = self.outputFormat, let file = self.audioFile {
-            if let tail = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: 4096) {
+            guard let tail = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: 4096) else {
+                self.removePartialAndClose()
+                self.state = .cancelled
+                return .failure(.underlyingFileError("could not allocate resample flush buffer"))
+            }
+            while true {
+                tail.frameLength = 0
                 var conversionError: NSError?
                 let status = converter.convert(to: tail, error: &conversionError) { _, outStatus in
                     outStatus.pointee = .endOfStream
                     return nil
                 }
-                if status != .error, tail.frameLength > 0 {
-                    try? file.write(from: tail)
+                if status == .error {
+                    self.removePartialAndClose()
+                    self.state = .cancelled
+                    return .failure(.underlyingFileError(
+                        "audio resample flush failed: \(conversionError?.localizedDescription ?? "unknown")"
+                    ))
+                }
+                if tail.frameLength > 0 {
+                    do {
+                        try file.write(from: tail)
+                    } catch {
+                        self.removePartialAndClose()
+                        self.state = .cancelled
+                        return .failure(.underlyingFileError("ALAC flush write failed: \(error.localizedDescription)"))
+                    }
                     self.writtenOutputFrames += Int64(tail.frameLength)
+                }
+                if status == .endOfStream || tail.frameLength == 0 {
+                    break
                 }
             }
         }
@@ -270,7 +292,7 @@ final nonisolated class MeetingCompactALACChunkSink: MeetingAudioChunkSink, @unc
         self.converter = nil
 
         do {
-            let check = try Self.verify(paths.partial)
+            let check = try Self.verify(paths.partial, expectedFrameCount: self.writtenOutputFrames)
             let identity = try Self.identity(paths.partial)
             guard !FileManager.default.fileExists(atPath: paths.final.path) else {
                 throw MeetingPCMSinkError.finalPathAlreadyExists(paths.final.path)
@@ -498,14 +520,25 @@ final nonisolated class MeetingCompactALACChunkSink: MeetingAudioChunkSink, @unc
         }
     }
 
-    private static func verify(_ url: URL) throws -> (bytes: Int64, hash: String, rate: Double, channels: Int, frames: Int64) {
+    private struct VerifiedALACAsset {
+        let bytes: Int64
+        let hash: String
+        let rate: Double
+        let channels: Int
+        let frames: Int64
+    }
+
+    private static func verify(_ url: URL, expectedFrameCount: Int64) throws -> VerifiedALACAsset {
         let file = try AVAudioFile(forReading: url)
         let format = file.processingFormat
         guard format.sampleRate == Self.targetSampleRate,
               Int(format.channelCount) == Self.targetChannelCount,
-              file.length > 0
+              file.length > 0,
+              Int64(file.length) == expectedFrameCount
         else {
-            throw MeetingPCMSinkError.finalizationVerificationFailed("ALAC CAF header mismatch")
+            throw MeetingPCMSinkError.finalizationVerificationFailed(
+                "ALAC CAF header or frame count mismatch (expected \(expectedFrameCount), got \(file.length))"
+            )
         }
         let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
         guard let bytes = (attrs[.size] as? NSNumber)?.int64Value, bytes > 0 else {
@@ -514,7 +547,7 @@ final nonisolated class MeetingCompactALACChunkSink: MeetingAudioChunkSink, @unc
         guard let hash = MeetingChunkPathConfinement.sha256Hex(contentsOf: url) else {
             throw MeetingPCMSinkError.finalizationVerificationFailed("could not hash ALAC CAF")
         }
-        return (bytes: bytes, hash: hash, rate: format.sampleRate, channels: Int(format.channelCount), frames: Int64(file.length))
+        return VerifiedALACAsset(bytes: bytes, hash: hash, rate: format.sampleRate, channels: Int(format.channelCount), frames: Int64(file.length))
     }
 
     private static func identity(_ url: URL) throws -> Identity {

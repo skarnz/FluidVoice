@@ -83,7 +83,7 @@ struct MeetingCalendarConnectBanner: View {
 
     var body: some View {
         if self.connection.isConnected {
-            MeetingNextCalendarCard(excluded: self.settings.meetingCalendarDisabledIDs)
+            MeetingUpcomingCalendarStrip()
         } else if Self.isShown(connection: self.connection, settings: self.settings) {
             MeetingCalendarCard(title: "Next meeting", detail: "See your next meeting and match recordings to invites.") {
                 HStack(spacing: self.theme.metrics.spacing.sm) {
@@ -176,6 +176,123 @@ struct MeetingCalendarProviderSheet: View {
                 self.connectionFailed = self.connection.access != .denied
             }
         }
+    }
+}
+
+/// Granola-style upcoming calendar strip backed by the shared `MeetingCalendarStore`.
+/// Shows up to 3 in-progress or upcoming meetings with 1-click Join & Record and Join buttons.
+private struct MeetingUpcomingCalendarStrip: View {
+    @ObservedObject private var store = AppServices.shared.meetingCalendarStore
+    @Environment(\.theme) private var theme
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 30)) { timeline in
+            let now = timeline.date
+            let today = Calendar.current.startOfDay(for: now)
+            let upcoming = self.upcomingEvents(at: now)
+            if !self.store.hasLoaded {
+                MeetingCalendarCard(title: "Upcoming meetings", detail: "Checking your calendar…")
+            } else if upcoming.isEmpty {
+                MeetingCalendarCard(title: "No upcoming meetings", detail: "Nothing scheduled in the next seven days.")
+            } else {
+                VStack(alignment: .leading, spacing: self.theme.metrics.spacing.xs) {
+                    ForEach(upcoming) { event in
+                        MeetingUpcomingEventRow(event: event, now: now, today: today)
+                    }
+                }
+            }
+        }
+        .onAppear {
+            self.store.start()
+        }
+    }
+
+    private func upcomingEvents(at now: Date) -> [MeetingCalendarEvent] {
+        let likely = self.store.upcomingMeetings(at: now, limit: 3, requireLikelyMeeting: true)
+        if !likely.isEmpty { return likely }
+        return self.store.upcomingMeetings(at: now, limit: 1, requireLikelyMeeting: false)
+    }
+}
+
+private struct MeetingUpcomingEventRow: View {
+    let event: MeetingCalendarEvent
+    let now: Date
+    let today: Date
+    @Environment(\.theme) private var theme
+
+    private var isInProgress: Bool {
+        self.event.start <= self.now && self.event.end > self.now
+    }
+
+    private var hasJoinURL: Bool {
+        self.event.primaryJoinLink?.joinURL != nil
+    }
+
+    var body: some View {
+        FluidSurfaceCard(padding: self.theme.metrics.spacing.md) {
+            HStack(spacing: self.theme.metrics.spacing.md) {
+                ZStack(alignment: .topTrailing) {
+                    FluidGlyphTile(
+                        systemImage: self.event.primaryJoinLink?.service.symbolName ?? "calendar",
+                        size: 36
+                    )
+                    if self.isInProgress {
+                        Circle()
+                            .fill(Color.green)
+                            .frame(width: 8, height: 8)
+                            .offset(x: 2, y: -2)
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: self.theme.metrics.spacing.xs) {
+                    Text(self.event.title)
+                        .fluidText(.rowTitle)
+                        .foregroundStyle(self.theme.look.text)
+                        .lineLimit(1)
+                        .help(self.event.title)
+                    Text(self.detail)
+                        .fluidText(.body)
+                        .foregroundStyle(self.theme.look.secondaryText)
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                HStack(spacing: self.theme.metrics.spacing.xs) {
+                    if let joinURL = self.event.primaryJoinLink?.joinURL {
+                        Button("Join") {
+                            NSWorkspace.shared.open(joinURL)
+                        }
+                        .fluidAction()
+                        .help("Open \(self.event.primaryJoinLink?.service.displayName ?? "meeting") link")
+                    }
+                    Button(self.hasJoinURL ? "Join & Record" : "Record") {
+                        AppServices.shared.startMeetingRecording(for: self.event, openJoinLink: self.hasJoinURL)
+                    }
+                    .fluidAction(.primary)
+                    .disabled(AppServices.shared.hasActiveMeetingSessionActivity)
+                }
+            }
+        }
+    }
+
+    private var detail: String {
+        let timeRange = (self.event.start..<self.event.end).formatted(date: .omitted, time: .shortened)
+        let prefix: String
+        if self.isInProgress {
+            prefix = "In progress"
+        } else {
+            let minutes = Int(ceil(self.event.start.timeIntervalSince(self.now) / 60))
+            if minutes > 0, minutes <= 60 {
+                prefix = "In \(minutes)m"
+            } else {
+                prefix = MeetingNextMeetingContent.dayLabel(for: self.event.start, today: self.today)
+            }
+        }
+        var parts = ["\(prefix) · \(timeRange)"]
+        if let people = self.event.attendeeSummary {
+            parts.append(people)
+        }
+        return parts.joined(separator: " · ")
     }
 }
 

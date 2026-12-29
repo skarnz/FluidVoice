@@ -282,4 +282,151 @@ final class MeetingCalendarEventMatcherTests: XCTestCase {
         XCTAssertTrue(merged[0].isOrganizer)
         XCTAssertEqual(merged[0].response, .accepted)
     }
+
+    func testCallLinksPreserveFullJoinURLsAndExpandedServices() {
+        let text = """
+        Join Zoom: https://us02web.zoom.us/j/84512345678?pwd=secretToken123
+        Meet: https://meet.google.com/abc-defg-hij
+        FaceTime: https://facetime.apple.com/join#v=1&p=abc
+        Slack: https://acme.slack.com/huddle/T123/C456
+        Whereby: https://whereby.com/aiscend-room
+        Jitsi: https://meet.jit.si/standup-daily
+        """
+        let links = MeetingCallLink.links(in: text)
+        let zoom = links.first(where: { $0.service == .zoom })
+        XCTAssertEqual(zoom?.room, "84512345678")
+        XCTAssertEqual(zoom?.joinURL?.absoluteString, "https://us02web.zoom.us/j/84512345678?pwd=secretToken123")
+        XCTAssertEqual(links.first(where: { $0.service == .googleMeet })?.room, "abc-defg-hij")
+        XCTAssertNotNil(links.first(where: { $0.service == .faceTime })?.joinURL)
+        XCTAssertNotNil(links.first(where: { $0.service == .slackHuddle })?.joinURL)
+        XCTAssertEqual(links.first(where: { $0.service == .whereby })?.room, "aiscend-room")
+        XCTAssertEqual(links.first(where: { $0.service == .jitsi })?.room, "standup-daily")
+    }
+
+    func testUpcomingReminderCoordinatorSelectsLikelyMeetingsAndRespectsSnoozeAndDismiss() {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let soloLunch = MeetingCalendarEvent(
+            id: "lunch",
+            calendarID: "cal-1",
+            title: "Lunch",
+            start: now.addingTimeInterval(60),
+            end: now.addingTimeInterval(3_660),
+            callLinks: [],
+            attendees: []
+        )
+        let clientCall = MeetingCalendarEvent(
+            id: "client-call",
+            calendarID: "cal-1",
+            title: "Client Kickoff",
+            start: now.addingTimeInterval(90),
+            end: now.addingTimeInterval(1_890),
+            callLinks: [MeetingCallLink(service: .googleMeet, room: "abc-defg-hij", urlString: "https://meet.google.com/abc-defg-hij")],
+            attendees: []
+        )
+        let laterCall = MeetingCalendarEvent(
+            id: "later-call",
+            calendarID: "cal-1",
+            title: "Design Review",
+            start: now.addingTimeInterval(600),
+            end: now.addingTimeInterval(2_400),
+            callLinks: [MeetingCallLink(service: .zoom, room: "12345", urlString: "https://zoom.us/j/12345")],
+            attendees: []
+        )
+
+        XCTAssertFalse(soloLunch.isLikelyMeeting)
+        XCTAssertTrue(clientCall.isLikelyMeeting)
+
+        let picked = MeetingUpcomingReminderCoordinator.nextReminderCandidate(
+            in: [soloLunch, clientCall, laterCall],
+            at: now,
+            leadSeconds: 120,
+            dismissedIDs: [],
+            startedIDs: [],
+            snoozedUntil: [:]
+        )
+        XCTAssertEqual(picked?.id, "client-call")
+
+        let snoozed = MeetingUpcomingReminderCoordinator.nextReminderCandidate(
+            in: [clientCall, laterCall],
+            at: now,
+            leadSeconds: 120,
+            dismissedIDs: [],
+            startedIDs: [],
+            snoozedUntil: ["client-call": now.addingTimeInterval(120)]
+        )
+        XCTAssertNil(snoozed)
+
+        let nextWake = MeetingUpcomingReminderCoordinator.nextWakeDate(
+            in: [clientCall, laterCall],
+            at: now,
+            leadSeconds: 120,
+            dismissedIDs: ["client-call"],
+            startedIDs: [],
+            snoozedUntil: [:]
+        )
+        XCTAssertEqual(nextWake, laterCall.start.addingTimeInterval(-120))
+    }
+
+    func testCalendarSpeakerNamerAppliesToSystemAudioMode() throws {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let mic = MeetingMicrophoneIdentity(captureDeviceID: "mic", displayName: "Mic")
+        let config = MeetingCaptureConfiguration(mode: .systemAudio, title: "Call", microphone: mic)
+        let timebase = MeetingTimebaseMetadata(startedHostTime: 0, machTimebaseNumerator: 1, machTimebaseDenominator: 1, firstPresentationTime: nil)
+        var session = MeetingSession(configuration: config, startedAt: now, timebase: timebase)
+        let me = try XCTUnwrap(MeetingCalendarAttendee(url: "mailto:spence@aiscend.ai", name: "Spence", isCurrentUser: true, isOrganizer: true, response: .accepted))
+        let guest = try XCTUnwrap(MeetingCalendarAttendee(url: "mailto:alex@acme.com", name: "Alex", isCurrentUser: false, isOrganizer: false, response: .accepted))
+        let event = MeetingCalendarEvent(id: "ev-1", calendarID: "c1", title: "Sync", start: now, end: now.addingTimeInterval(1_800), attendees: [me, guest])
+        session.linkCalendarEvent(event, source: .user)
+
+        let localID = UUID()
+        let remoteID = UUID()
+        let micSpeaker = MeetingSessionSpeaker(
+            id: localID,
+            displayName: "You",
+            trackKind: .microphone,
+            isLocalUser: true,
+            identityCandidates: [],
+            mergedIntoSpeakerID: nil
+        )
+        let remoteSpeaker = MeetingSessionSpeaker(
+            id: remoteID,
+            displayName: "Speaker 1",
+            trackKind: .applicationAudio,
+            isLocalUser: false,
+            identityCandidates: [],
+            mergedIntoSpeakerID: nil
+        )
+        session.speakers = [micSpeaker, remoteSpeaker]
+        let trackID = UUID()
+        session.transcriptSegments = [
+            MeetingTranscriptSegment(
+                id: UUID(),
+                start: .init(value: 0, timescale: 1),
+                end: .init(value: 1, timescale: 1),
+                sourceTrackID: trackID,
+                speakerID: localID,
+                text: "Hi",
+                revision: 0,
+                status: .final,
+                overlap: .none,
+                completeness: .complete
+            ),
+            MeetingTranscriptSegment(
+                id: UUID(),
+                start: .init(value: 1, timescale: 1),
+                end: .init(value: 2, timescale: 1),
+                sourceTrackID: trackID,
+                speakerID: remoteID,
+                text: "Hello",
+                revision: 0,
+                status: .final,
+                overlap: .none,
+                completeness: .complete
+            ),
+        ]
+
+        MeetingCalendarSpeakerNamer.applyNames(to: &session)
+        XCTAssertEqual(session.speakers.first(where: { $0.id == localID })?.displayName, "Spence")
+        XCTAssertEqual(session.speakers.first(where: { $0.id == remoteID })?.displayName, "Alex")
+    }
 }

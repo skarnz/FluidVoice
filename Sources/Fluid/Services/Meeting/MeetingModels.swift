@@ -282,6 +282,8 @@ nonisolated struct MeetingCaptureConfiguration: Codable, Equatable {
     var microphone: MeetingMicrophoneIdentity
     var chunkDuration: TimeInterval
     var timestampDefaultTitle: Bool? = nil
+    /// Pre-linked calendar invite when started from a proactive pre-meeting Join & Record action.
+    var prelinkedCalendarEvent: MeetingCalendarEvent? = nil
 
     init(
         mode: MeetingCaptureMode,
@@ -291,7 +293,8 @@ nonisolated struct MeetingCaptureConfiguration: Codable, Equatable {
         application: MeetingApplicationIdentity? = nil,
         microphone: MeetingMicrophoneIdentity,
         chunkDuration: TimeInterval = Self.defaultChunkDuration,
-        timestampDefaultTitle: Bool = false
+        timestampDefaultTitle: Bool = false,
+        prelinkedCalendarEvent: MeetingCalendarEvent? = nil
     ) {
         self.mode = mode
         self.title = title
@@ -301,6 +304,7 @@ nonisolated struct MeetingCaptureConfiguration: Codable, Equatable {
         self.microphone = microphone
         self.chunkDuration = max(60, chunkDuration)
         self.timestampDefaultTitle = timestampDefaultTitle
+        self.prelinkedCalendarEvent = prelinkedCalendarEvent
     }
 
     func validate() throws {

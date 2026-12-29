@@ -373,15 +373,15 @@ final class AppServices: ObservableObject {
     /// - System-daemon call apps (FaceTime, Continuity Phone) record in `.systemAudio` mode because
     ///   their remote audio is emitted by `avconferenced` / `callservicesd`, outside the app process.
     /// - Browsers (Chrome, Safari, Arc, Dia, PWAs) and native apps match `(bundleID, pid)` first,
-    ///   then fall back to an unambiguous case-insensitive `bundleID` or parent browser (for PWAs),
-    ///   and finally fall back to `.systemAudio` if ScreenCaptureKit cannot expose the process directly.
+    ///   then fall back only to a unique (`count == 1`) case-insensitive `bundleID` or parent browser
+    ///   (for PWAs), failing closed with `MeetingCaptureError.applicationUnavailable` if absent or ambiguous.
     nonisolated static func resolveAutoDetectedCaptureConfiguration(
         target: MeetingAutoDetector.ResolvedTarget,
         applications: [MeetingApplicationIdentity],
         microphone: MeetingMicrophoneIdentity,
         languageCode: String = "en",
         fallbackDisplayName: String? = nil
-    ) -> MeetingCaptureConfiguration {
+    ) throws -> MeetingCaptureConfiguration {
         var resolvedMicrophone = microphone
         resolvedMicrophone.role = .unknown
 
@@ -411,9 +411,8 @@ final class AppServices: ObservableObject {
             let byBundle = applications.filter {
                 $0.bundleIdentifier.caseInsensitiveCompare(bundleIdentifier) == .orderedSame
             }
-            if byBundle.count == 1 { return byBundle[0] }
-            if let withDisplay = byBundle.first(where: { $0.displayID != nil }) { return withDisplay }
-            return byBundle.first
+            guard byBundle.count == 1 else { return nil }
+            return byBundle[0]
         }
 
         var resolvedApp = matchingApplication(bundleIdentifier: target.bundleIdentifier, processID: target.pid)
@@ -423,30 +422,20 @@ final class AppServices: ObservableObject {
             resolvedApp = matchingApplication(bundleIdentifier: parentBrowser, processID: nil)
         }
 
-        if var application = resolvedApp {
-            if let windowID = target.windowID,
-               application.bundleIdentifier.caseInsensitiveCompare(target.bundleIdentifier) == .orderedSame
-            {
-                application.windowID = windowID
-            }
-            return MeetingCaptureConfiguration(
-                mode: .onlineCall,
-                title: MeetingTranscriptionSetupDraft.defaultTitle(mode: .onlineCall, applicationDisplayName: application.displayName),
-                languageCode: languageCode,
-                platform: MeetingPlatformProfile(identifier: application.bundleIdentifier, displayName: application.displayName),
-                application: application,
-                microphone: resolvedMicrophone,
-                timestampDefaultTitle: true
-            )
+        guard var application = resolvedApp else {
+            throw MeetingCaptureError.applicationUnavailable(target.bundleIdentifier)
         }
-
-        let displayName = fallbackDisplayName ?? target.bundleIdentifier
+        if let windowID = target.windowID,
+           application.bundleIdentifier.caseInsensitiveCompare(target.bundleIdentifier) == .orderedSame
+        {
+            application.windowID = windowID
+        }
         return MeetingCaptureConfiguration(
-            mode: .systemAudio,
-            title: MeetingTranscriptionSetupDraft.defaultTitle(mode: .onlineCall, applicationDisplayName: displayName),
+            mode: .onlineCall,
+            title: MeetingTranscriptionSetupDraft.defaultTitle(mode: .onlineCall, applicationDisplayName: application.displayName),
             languageCode: languageCode,
-            platform: MeetingPlatformProfile(identifier: target.bundleIdentifier, displayName: displayName),
-            application: nil,
+            platform: MeetingPlatformProfile(identifier: application.bundleIdentifier, displayName: application.displayName),
+            application: application,
             microphone: resolvedMicrophone,
             timestampDefaultTitle: true
         )
@@ -479,7 +468,7 @@ final class AppServices: ObservableObject {
         let fallbackDisplayName = NSWorkspace.shared.urlForApplication(withBundleIdentifier: target.bundleIdentifier).map {
             FileManager.default.displayName(atPath: $0.path).replacingOccurrences(of: ".app", with: "")
         }
-        let configuration = Self.resolveAutoDetectedCaptureConfiguration(
+        let configuration = try Self.resolveAutoDetectedCaptureConfiguration(
             target: target,
             applications: applications,
             microphone: microphone,
@@ -489,6 +478,51 @@ final class AppServices: ObservableObject {
         _ = try await coordinator.startRecording(configuration: configuration)
         detector.adoptStartedEpisode(episodeID: episodeID)
         AppNavigationRouter.shared.request(.meetingTranscription)
+    }
+
+    /// One-click Granola-style Join & Record (or Record) launched from the pre-meeting banner,
+    /// Home upcoming strip, or Menu Bar upcoming section.
+    func startMeetingRecording(for event: MeetingCalendarEvent, openJoinLink: Bool) {
+        self._meetingUpcomingReminderCoordinator?.markStarted(eventID: event.id)
+        if openJoinLink, let url = event.primaryJoinLink?.joinURL {
+            NSWorkspace.shared.open(url)
+        }
+        guard SettingsStore.shared.fluidMeetEnabled, !self.hasActiveMeetingSessionActivity else {
+            AppNavigationRouter.shared.request(.meetingTranscription)
+            return
+        }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let coordinator = self.meetingSessionCoordinator
+                let preferredUID = self.microphonePreferenceCoordinator.inputDeviceForCapture()?.uid
+                    ?? SettingsStore.shared.preferredInputDeviceUID
+                var microphone = try await MeetingCaptureSourceCatalog.defaultMicrophone(preferredCoreAudioUID: preferredUID)
+                microphone.role = .unknown
+                let languageCode = SettingsStore.shared.meetingRecordingDefaults.languageCode ?? "en"
+                let platform = event.primaryJoinLink.map {
+                    MeetingPlatformProfile(identifier: $0.service.rawValue, displayName: $0.service.displayName)
+                }
+                let configuration = MeetingCaptureConfiguration(
+                    mode: .systemAudio,
+                    title: event.title,
+                    languageCode: languageCode,
+                    platform: platform,
+                    application: nil,
+                    microphone: microphone,
+                    timestampDefaultTitle: false,
+                    prelinkedCalendarEvent: event
+                )
+                _ = try await coordinator.startRecording(configuration: configuration)
+                AppNavigationRouter.shared.request(.meetingTranscription)
+            } catch {
+                DebugLogger.shared.warning(
+                    "Could not start calendar meeting recording for \(event.id): \(error.localizedDescription)",
+                    source: "AppServices"
+                )
+                AppNavigationRouter.shared.request(.meetingTranscription)
+            }
+        }
     }
 
     /// Read-only meeting check that does not initialize the meeting stack.
@@ -521,6 +555,8 @@ final class AppServices: ObservableObject {
         self.hasActiveMeetingSessionActivity || self._asr?.activeExclusiveActivity == .meeting
     }
 
+    private(set) lazy var meetingCalendarStore = MeetingCalendarStore()
+    private var _meetingUpcomingReminderCoordinator: MeetingUpcomingReminderCoordinator?
     private var cancellables = Set<AnyCancellable>()
     private var hasScheduledStartupAudioSweep = false
 
@@ -547,9 +583,13 @@ final class AppServices: ObservableObject {
         guard SettingsStore.shared.fluidMeetEnabled else {
             self._meetingAutoDetector?.stop()
             self._meetingAutoDetector = nil
+            self._meetingUpcomingReminderCoordinator?.stop()
+            self._meetingUpcomingReminderCoordinator = nil
+            self.meetingCalendarStore.stop()
             self.meetingAutomaticTarget = nil
             self.meetingAutoDetectHealth = nil
             MeetingDetectionPromptController.shared.cancelForFeatureDisable()
+            MeetingUpcomingPromptController.shared.hide()
             MeetingRecordingSourcePromptController.shared.cancel()
             MeetingStillRecordingNudgeController.shared.hide()
             MeetingRecordingPillController.shared.deactivate()
@@ -560,11 +600,29 @@ final class AppServices: ObservableObject {
             MeetingRecordingPillController.shared.activate(coordinator: coordinator)
         } else if !self.hasScheduledStartupAudioSweep {
             self.hasScheduledStartupAudioSweep = true
-            Task(priority: .utility) {
-                await MeetingSessionCoordinator.sweepExpiredAudioOnStartup()
+            Task(priority: .utility) { [weak self] in
+                guard await MeetingSessionCoordinator.hasExpiredAudioOnDisk() else { return }
+                await MainActor.run {
+                    guard let self,
+                          SettingsStore.shared.fluidMeetEnabled,
+                          self._meetingSessionCoordinator == nil
+                    else { return }
+                    _ = self.meetingSessionCoordinator
+                }
             }
         }
         _ = self.meetingAutoDetector
+        self.meetingCalendarStore.start()
+        if self._meetingUpcomingReminderCoordinator == nil {
+            let reminder = MeetingUpcomingReminderCoordinator(
+                calendarStore: self.meetingCalendarStore,
+                onJoinAndRecord: { [weak self] event, openJoinLink in
+                    self?.startMeetingRecording(for: event, openJoinLink: openJoinLink)
+                }
+            )
+            self._meetingUpcomingReminderCoordinator = reminder
+            reminder.start()
+        }
     }
 
     // MARK: - Change Forwarding
